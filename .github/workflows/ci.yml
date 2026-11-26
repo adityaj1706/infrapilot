@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          # Lowest version pyproject.toml supports; local dev runs newer.
+          python-version: "3.11"
+      - run: make install
+      - run: make lint
+      - run: make test
