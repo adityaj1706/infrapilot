@@ -1,0 +1,79 @@
+# InfraPilot: rules for coding agents
+
+InfraPilot turns a natural-language request into validated, policy-checked
+Terraform and opens a GitHub PR after human approval. The full design is in
+`docs/blueprint.md`. Read the section relevant to your task before coding.
+Work through `TASKS.md` in order, one task per session.
+
+## Invariants (never break these; ask the user before changing any)
+
+1. The LLM returns only JSON that validates against a Pydantic model.
+   It never returns HCL, shell commands, or file paths.
+2. Terraform is produced only by Jinja2 templates in
+   `backend/app/terraform/templates/`. No string-built HCL elsewhere.
+3. Repairs change the spec, never the `.tf` files. All patches go through
+   `app.spec.patches.apply_patches`, which enforces the tunable list and the
+   lock on user-explicit fields. Do not bypass or loosen it.
+4. Status changes go through `app.runs.states.assert_transition`.
+5. Sandbox commands are the fixed argv lists in `sandbox/runner.py`.
+   Never `shell=True`. Never build a command from user or LLM text.
+6. Sandbox containers get: no network, no bind mounts, no Docker socket,
+   no secrets. Files go in and out through the Docker archive API.
+7. The API process does no slow or external work. The worker does.
+8. No `terraform plan` or `apply`. No AWS credentials anywhere.
+9. Secrets come from environment variables only. Never log or return them.
+10. Do not add Redis, Celery, LangGraph, LocalStack, or a second database.
+
+## Working rules
+
+- Verify before you use: check a library's real API (installed version or
+  docs) instead of guessing. If you cannot verify, say so.
+- Smallest change that completes the task. No speculative abstractions.
+- Every task ends with tests that pass. Run them; paste the result.
+- A test that cannot fail is not a test. Include a failing-input case.
+- If a task's acceptance check cannot be met, stop and report why.
+  Do not weaken the check or stub the behaviour.
+- Do not edit files under `backend/app/spec/`, `backend/app/runs/states.py`
+  or `backend/app/findings/models.py` without stating the reason first:
+  they are shared contracts.
+- Explain each non-obvious decision in one or two sentences in the PR or
+  session summary. The developer must be able to defend the code.
+
+## Layout
+
+```
+backend/app/api/           HTTP routes, schemas, SSE
+backend/app/core/          settings, DB session, logging
+backend/app/models/        SQLAlchemy models
+backend/app/runs/          state machine, worker loop, events
+backend/app/spec/          InfraSpec, LLM parser, patches
+backend/app/terraform/     renderer + templates
+backend/app/sandbox/       Docker runner, result parsing
+backend/app/findings/      normalisers, rule table, repair planner
+backend/app/integrations/  llm.py, github.py, infracost.py
+backend/tests/             unit/, integration/, fixtures/
+sandbox/                   image for terraform/checkov
+frontend/                  React + Vite (created in week 2)
+```
+
+## Commands
+
+```
+make install     install backend deps into a virtualenv
+make test        unit tests (no Docker, no network)
+make lint        ruff
+make db          start PostgreSQL
+make sandbox     build the sandbox image
+```
+
+## Stack (fixed)
+
+Python 3.11+, FastAPI, Pydantic v2, SQLAlchemy 2, Alembic, PostgreSQL 16,
+Jinja2, Docker SDK for Python, httpx, pytest. Frontend: React, Vite,
+TypeScript, Tailwind, TanStack Query.
+
+## Status of this starter
+
+Tested: `app/spec`, `app/runs/states.py`, `app/findings/models.py`.
+Not yet tested (verify in Task 3): `sandbox/Dockerfile`, `sandbox/runner.py`
+inside a container, pinned tool versions.

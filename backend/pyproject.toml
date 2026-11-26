@@ -1,0 +1,34 @@
+[project]
+name = "infrapilot"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+  "pydantic>=2.6",
+  "jinja2>=3.1",
+  "docker>=7.0",
+]
+
+# Added as the tasks reach them (keep installs small until needed):
+#   week 2: fastapi, uvicorn[standard], sqlalchemy>=2, alembic, psycopg[binary], httpx
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.5"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "S"]
+ignore = ["S101"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["app*"]
