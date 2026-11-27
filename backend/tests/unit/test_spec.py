@@ -105,7 +105,7 @@ def test_resolve_pointer():
     [
         ("shop--data", "consecutive hyphens"),
         ("shop-", "end with a hyphen"),
-        ("xn--shop", "consecutive hyphens"),
+        ("xn--shop", "S3-reserved prefix"),
         ("sthree-shop", "S3-reserved prefix"),
         ("amzn-s3-demo-shop", "S3-reserved prefix"),
     ],

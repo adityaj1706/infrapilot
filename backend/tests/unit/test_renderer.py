@@ -224,7 +224,10 @@ def test_database_security_settings_are_fixed():
     assert arg(block, "storage_encrypted") == "true"
     assert arg(block, "manage_master_user_password") == "true"
     assert arg(block, "skip_final_snapshot") == "false"
-    assert arg(block, "final_snapshot_identifier") == '"demo-staging-main-final"'
+    assert arg(block, "final_snapshot_identifier") == (
+        '"demo-staging-main-final-${formatdate("YYYYMMDDhhmmss", timestamp())}"'
+    )
+    assert re.search(r"lifecycle \{\n\s+ignore_changes = \[final_snapshot_identifier\]", block)
     assert arg(block, "db_subnet_group_name") == "aws_db_subnet_group.main.name"
     assert arg(block, "vpc_security_group_ids") == "[aws_security_group.main_db.id]"
     assert arg(resource_block(hcl, "aws_db_subnet_group", "main"), "subnet_ids") == "aws_subnet.private[*].id"
@@ -285,6 +288,10 @@ def test_edge_case_names_render_within_aws_limits(project, component):
         hcl = files["storage.tf" if rtype == "aws_s3_bucket" else "database.tf"]
         block = resource_block(hcl, rtype, component + ("_db" if rtype == "aws_security_group" else ""))
         value = arg(block, attr).strip('"')
+        if attr == "final_snapshot_identifier":
+            static, _, expr = value.partition("${")
+            assert expr == 'formatdate("YYYYMMDDhhmmss", timestamp())}', value
+            value = static + "2026" * 3 + "01"  # 14 characters, as formatdate produces
         assert len(value) <= limit, (rtype, attr, value)
         seen.add((rtype, attr))
         if rtype == "aws_db_instance":

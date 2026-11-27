@@ -39,10 +39,18 @@ resource "aws_db_instance" "orders" {
   vpc_security_group_ids = [aws_security_group.orders_db.id]
   publicly_accessible    = false
 
-  # Always keep a final snapshot on delete. The name is fixed so the output is
-  # deterministic; deleting a recreated instance fails until the old snapshot
-  # with this name is removed.
+  # To destroy: first apply with deletion_protection = false.
+  #
+  # Always keep a final snapshot on delete. Snapshot names must be unique per
+  # account and region, so the name carries the instance's creation time:
+  # timestamp() is evaluated once at create, and ignore_changes keeps that
+  # stored value, which is what Terraform uses at delete. The file text stays
+  # fixed. AWS never deletes these snapshots; they cost money until removed.
   skip_final_snapshot       = false
-  final_snapshot_identifier = "shop-data-staging-orders-final"
+  final_snapshot_identifier = "shop-data-staging-orders-final-${formatdate("YYYYMMDDhhmmss", timestamp())}"
   copy_tags_to_snapshot     = true
+
+  lifecycle {
+    ignore_changes = [final_snapshot_identifier]
+  }
 }

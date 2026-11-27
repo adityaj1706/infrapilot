@@ -24,12 +24,13 @@ def _aws_name_rules(value: str) -> str:
     and S3 reserves some bucket name prefixes. Enforcing them here means every
     valid spec renders: the renderer never has to reject or rewrite a name.
     """
+    # Reserved prefixes first: "xn--shop" should name the prefix, not the "--".
+    if value.startswith(RESERVED_NAME_PREFIXES):
+        raise ValueError(f"name must not start with an S3-reserved prefix {RESERVED_NAME_PREFIXES}")
     if "--" in value:
         raise ValueError("name must not contain consecutive hyphens ('--')")
     if value.endswith("-"):
         raise ValueError("name must not end with a hyphen")
-    if value.startswith(RESERVED_NAME_PREFIXES):
-        raise ValueError(f"name must not start with an S3-reserved prefix {RESERVED_NAME_PREFIXES}")
     return value
 
 
