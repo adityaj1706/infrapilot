@@ -98,3 +98,36 @@ def test_resolve_pointer():
     for bad in ["buckets/0", "/buckets/1", "/buckets/x", "/buckets/0/name/more", "/"]:
         with pytest.raises(ValueError):
             resolve_pointer(data, bad)
+
+
+@pytest.mark.parametrize(
+    ("bad_name", "rule"),
+    [
+        ("shop--data", "consecutive hyphens"),
+        ("shop-", "end with a hyphen"),
+        ("xn--shop", "S3-reserved prefix"),
+        ("sthree-shop", "S3-reserved prefix"),
+        ("amzn-s3-demo-shop", "S3-reserved prefix"),
+    ],
+)
+@pytest.mark.parametrize("where", ["project", "bucket", "database", "service"])
+def test_aws_name_rules_rejected_with_named_rule(bad_name, rule, where):
+    data = example()
+    if where == "project":
+        data["name"] = bad_name
+    else:
+        data[f"{where}s"][0]["name"] = bad_name
+        data["grants"] = []
+    with pytest.raises(ValidationError, match=rule):
+        InfraSpec.model_validate(data)
+
+
+@pytest.mark.parametrize(
+    "good_name",
+    ["sg-shop", "a-b", "ab", "x" * 31, "a" + "-b" * 15, "xn-shop", "sthree", "amzn-s3-demo", "s3-shop"],
+)
+def test_close_but_valid_names_accepted(good_name):
+    data = example()
+    data["name"] = good_name
+    data["databases"][0]["name"] = good_name
+    assert InfraSpec.model_validate(data).name == good_name

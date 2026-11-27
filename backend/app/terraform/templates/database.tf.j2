@@ -1,0 +1,61 @@
+{% for d in databases %}
+{% if not loop.first %}
+
+{% endif %}
+# Database "{{ d.db.name }}": RDS PostgreSQL in the private subnets.
+resource "aws_db_subnet_group" "{{ d.db.name }}" {
+  name       = "{{ d.identifier }}"
+  subnet_ids = aws_subnet.private[*].id
+}
+
+# No ingress and no egress rules: nothing can reach the database yet.
+# Leaving out egress also removes AWS's default allow-all outbound rule.
+# Service-to-database access comes with the service template. Add it as
+# separate aws_vpc_security_group_ingress_rule / aws_vpc_security_group_egress_rule
+# resources, never as inline ingress/egress blocks here: mixing the two styles
+# makes Terraform keep rewriting the rules on every apply.
+resource "aws_security_group" "{{ d.db.name }}_db" {
+  name        = "infrapilot-{{ d.identifier }}-db"
+  description = "Database {{ d.db.name }}"
+  vpc_id      = aws_vpc.main.id
+}
+
+resource "aws_db_instance" "{{ d.db.name }}" {
+  identifier     = "{{ d.identifier }}"
+  engine         = "{{ d.db.engine }}"
+  engine_version = "{{ d.db.engine_version }}"
+  instance_class = "{{ d.db.instance_class }}"
+
+  allocated_storage = {{ d.db.storage_gb }}
+  storage_type      = "gp3"
+  storage_encrypted = true
+
+  multi_az                = {{ "true" if d.db.multi_az else "false" }}
+  backup_retention_period = {{ d.db.backup_days }}
+  deletion_protection     = {{ "true" if d.db.deletion_protection else "false" }}
+
+  # RDS generates the password and stores it in Secrets Manager, so no
+  # password appears in these files or in the Terraform state.
+  username                    = "dbadmin"
+  manage_master_user_password = true
+
+  db_subnet_group_name   = aws_db_subnet_group.{{ d.db.name }}.name
+  vpc_security_group_ids = [aws_security_group.{{ d.db.name }}_db.id]
+  publicly_accessible    = false
+
+  # To destroy: first apply with deletion_protection = false.
+  #
+  # Always keep a final snapshot on delete. Snapshot names must be unique per
+  # account and region, so the name carries the instance's creation time:
+  # timestamp() is evaluated once at create, and ignore_changes keeps that
+  # stored value, which is what Terraform uses at delete. The file text stays
+  # fixed. AWS never deletes these snapshots; they cost money until removed.
+  skip_final_snapshot       = false
+  final_snapshot_identifier = "{{ d.identifier }}-final-${formatdate("YYYYMMDDhhmmss", timestamp())}"
+  copy_tags_to_snapshot     = true
+
+  lifecycle {
+    ignore_changes = [final_snapshot_identifier]
+  }
+}
+{% endfor %}
