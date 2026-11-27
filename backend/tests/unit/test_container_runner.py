@@ -74,6 +74,27 @@ def test_run_step_timeout_kills_whole_process_group(work):
     assert time.monotonic() - started < 4
 
 
+def alive(pid: int) -> bool:
+    try:
+        state = Path(f"/proc/{pid}/status").read_text()
+    except FileNotFoundError:
+        return False
+    return "\nState:\tZ" not in state  # a zombie is dead, just not yet reaped
+
+
+def test_run_step_kills_children_after_normal_exit(work):
+    # The shell exits at once, leaving a background child that holds the pipes.
+    started = time.monotonic()
+    step = cr.run_step("leak", ["sh", "-c", "sleep 30 & echo $!"])
+    assert step["exit_code"] == 0 and not step["timed_out"]
+    assert time.monotonic() - started < 4  # readers were not left waiting on the child
+    pid = int(step["stdout"])
+    deadline = time.monotonic() + 2
+    while alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not alive(pid)
+
+
 def test_run_step_missing_tool(work):
     step = cr.run_step("nope", ["definitely-not-installed-tool"])
     assert step["exit_code"] == -2 and "not installed" in step["stderr"]

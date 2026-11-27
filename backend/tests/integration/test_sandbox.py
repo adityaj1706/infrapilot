@@ -15,6 +15,7 @@ import pytest
 
 from app.sandbox.runner import (
     CONTAINER_KWARGS,
+    MAX_FILE_BYTES,
     SANDBOX_IMAGE,
     WORKDIR,
     SandboxError,
@@ -149,6 +150,8 @@ def test_container_settings_applied(client):
         assert host["NanoCpus"] == 1_000_000_000 and host["PidsLimit"] == 256
         assert not host.get("Binds") and not host.get("Mounts") and not c.attrs["Mounts"]
         assert c.attrs["Config"]["User"] == "10001:10001"
+        assert host["Ulimits"] == [{"Name": "fsize", "Soft": MAX_FILE_BYTES, "Hard": MAX_FILE_BYTES}]
+        assert host["LogConfig"] == {"Type": "json-file", "Config": {"max-size": "1m", "max-file": "1"}}
         # Docker never forwards the caller's environment; the container gets
         # exactly the image's variables and nothing added on top.
         image_env = client.images.get(SANDBOX_IMAGE).attrs["Config"]["Env"]
@@ -206,6 +209,63 @@ def test_mirror_serves_only_the_aws_provider(client):
     assert [s.name for s in result.steps] == ["fmt", "init"]
     assert result.steps[-1].exit_code != 0
     assert "hashicorp/random" in result.steps[-1].stderr
+
+
+FILE_PROBE = """
+import errno, json, os
+def write(path, mib):
+    try:
+        with open(path, "wb") as f:
+            for _ in range(mib):
+                f.write(b"\\0" * 1048576)
+        return "ok"
+    except OSError as exc:
+        return errno.errorcode.get(exc.errno, str(exc.errno))
+out = {"under": write("/work/under", 60), "over": write("/work/over", 70), "tmp": write("/tmp/over", 70)}
+out["over_size"] = os.path.getsize("/work/over")
+print(json.dumps(out))
+"""
+
+
+def test_file_larger_than_limit_cannot_be_written(client):
+    code, out, err = run_command(client, ["python", "-c", FILE_PROBE])
+    assert code == 0, err
+    got = json.loads(out)
+    assert got["under"] == "ok"  # 60 MiB: below the limit, so the limit is the cause below
+    assert got["over"] == "EFBIG" and got["tmp"] == "EFBIG"
+    assert got["over_size"] == MAX_FILE_BYTES  # stopped exactly at the limit
+    # Tools that don't ignore SIGXFSZ (Python does) are killed by it: 128 + 25.
+    dd = "dd if=/dev/zero of=/work/x bs=1M count=70 2>/dev/null; echo $?"
+    code, out, _ = run_command(client, ["sh", "-c", dd])
+    assert out.strip() == "153"
+
+
+def test_container_log_output_is_capped(client):
+    code, out, _ = run_command(client, ["sh", "-c", "head -c 30000000 /dev/zero | tr '\\0' x"])
+    assert code == 0
+    assert len(out) <= 1_100_000  # 30 MB written, only the last ~1 MB kept
+
+
+RUNNER_CLEANUP = """
+import json, os, sys, time
+sys.path.insert(0, "/opt")
+import runner
+started = time.monotonic()
+# The background sleep leaves the process group (setsid) and keeps the pipes.
+step = runner.run_step("escape", ["sh", "-c", "setsid sleep 300 & echo $!"])
+left = [e for e in os.listdir("/proc") if e.isdigit() and e != "1"]
+print(json.dumps({"pid": os.getpid(), "secs": time.monotonic() - started, "left": left, "step": step}))
+"""
+
+
+def test_runner_kills_escaped_children_between_steps(client):
+    code, out, err = run_command(client, ["python", "-c", RUNNER_CLEANUP])
+    assert code == 0, err
+    got = json.loads(out)
+    assert got["pid"] == 1  # same position as the real entrypoint
+    assert got["step"]["exit_code"] == 0 and got["step"]["stdout"].strip().isdigit()
+    assert got["left"] == []  # killed and reaped: no process, no zombie
+    assert got["secs"] < 4
 
 
 # Checkov makes no network calls at all (not merely blocked ones): Python

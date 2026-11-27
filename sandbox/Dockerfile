@@ -52,9 +52,12 @@ RUN printf 'terraform {\n  required_providers {\n    aws = {\n      source  = "h
 # ---- final -----------------------------------------------------------------
 FROM ${BASE_IMAGE}
 
-ARG CHECKOV_VERSION=3.4.11
-
-RUN pip install --no-cache-dir "checkov==${CHECKOV_VERSION}"
+# Checkov and all of its dependencies, pinned with hashes (generated from
+# requirements.in by `make lock-sandbox`). pip rejects any file whose hash
+# differs, and --no-deps means nothing outside the lock is installed.
+COPY requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir --require-hashes --no-deps -r /tmp/requirements.txt \
+ && rm /tmp/requirements.txt
 
 COPY --from=builder /usr/local/bin/terraform /usr/local/bin/terraform
 COPY --from=builder /opt/mirror /opt/mirror

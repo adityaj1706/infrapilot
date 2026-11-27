@@ -19,6 +19,7 @@ import docker
 import docker.errors
 import requests
 from docker.models.containers import Container
+from docker.types import LogConfig, Ulimit
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 log = logging.getLogger(__name__)
@@ -33,6 +34,12 @@ RESULT_PATH = f"{WORKDIR}/result.json"
 # 1 GiB gives 2x the lowest clean limit. Swap equals memory, so no swap.
 MEMORY_LIMIT = "1g"
 
+# Largest file any process may write (RLIMIT_FSIZE, bytes). The biggest file a
+# run writes is result.json (<= 16 MB); `init` symlinks the provider from the
+# mirror instead of copying it (verified: .terraform is 66 bytes). This bounds
+# each file, not total disk use; the container's writable layer has no quota.
+MAX_FILE_BYTES = 64 * 1024 * 1024
+
 # Every container this module creates uses exactly these settings.
 CONTAINER_KWARGS: dict = {
     "image": SANDBOX_IMAGE,
@@ -45,6 +52,10 @@ CONTAINER_KWARGS: dict = {
     "nano_cpus": 1_000_000_000,  # 1 CPU
     "pids_limit": 256,
     "environment": {},  # nothing from the host environment, so no secrets
+    "ulimits": [Ulimit(name="fsize", soft=MAX_FILE_BYTES, hard=MAX_FILE_BYTES)],
+    # Container stdout/stderr is stored on the host by the log driver; cap it
+    # (daemon defaults vary, and json-file is unbounded by default).
+    "log_config": LogConfig(type="json-file", config={"max-size": "1m", "max-file": "1"}),
 }
 
 # Names become tar member paths; this keeps them flat inside /work.

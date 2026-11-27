@@ -6,6 +6,7 @@ can change what is executed.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -64,9 +65,41 @@ def bounded_text(raw: bytes, limit: int = MAX_OUTPUT) -> str:
     return text[:lo]
 
 
+def _kill_group(pgid: int) -> None:
+    # The group may already be empty (everything exited, leader reaped).
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(pgid, signal.SIGKILL)
+
+
+def _kill_leftovers(pgid: int) -> None:
+    """Kill everything a finished step left running, before the next step.
+
+    Outside the container (unit tests) only the step's process group is
+    killed. Inside it this runner is PID 1, so every other process is a
+    leftover: kill them all, including any that left the group via setsid(),
+    then reap them, since orphans are re-parented to PID 1.
+    """
+    _kill_group(pgid)
+    if os.getpid() != 1:
+        return
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        others = [int(e) for e in os.listdir("/proc") if e.isdigit() and int(e) != 1]
+        for pid in others:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        with contextlib.suppress(ChildProcessError):
+            while os.waitpid(-1, os.WNOHANG)[0] > 0:
+                pass
+        if not others:
+            return
+        time.sleep(0.01)
+
+
 def run_step(name: str, argv: list[str], timeout_s: float = STEP_TIMEOUT_S) -> dict:
     started = time.monotonic()
     out, err = bytearray(), bytearray()
+    note = ""
     try:
         # Own process group, so a timeout kills the tool and every child it
         # spawned (e.g. the provider plugin), which also closes the pipes.
@@ -85,17 +118,22 @@ def run_step(name: str, argv: list[str], timeout_s: float = STEP_TIMEOUT_S) -> d
         try:
             code, timed_out = proc.wait(timeout=timeout_s), False
         except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
+            _kill_group(proc.pid)
             code, timed_out = proc.wait(), True
+        # Also after a normal exit: a child may still be running and holding
+        # the pipes. Killing it closes them, so the readers reach EOF.
+        _kill_leftovers(proc.pid)
         for r in readers:
-            r.join(timeout=5)  # a detached grandchild could hold a pipe open
+            r.join(timeout=5)
+        if any(r.is_alive() for r in readers):  # only possible outside PID 1
+            note = "\n[runner: a process outlived cleanup; output may be incomplete]"
     return {
         "name": name,
         "exit_code": -1 if timed_out else code,
         "timed_out": timed_out,
         "duration_ms": int((time.monotonic() - started) * 1000),
         "stdout": bounded_text(bytes(out)),
-        "stderr": bounded_text(bytes(err)),
+        "stderr": bounded_text(bytes(err) + note.encode()),
     }
 
 
