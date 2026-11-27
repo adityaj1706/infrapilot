@@ -1,4 +1,4 @@
-.PHONY: install test lint db sandbox
+.PHONY: install test test-integration lint db sandbox lock-sandbox
 
 VENV := backend/.venv
 PY := $(VENV)/bin/python
@@ -11,6 +11,9 @@ install:
 test:
 	cd backend && .venv/bin/python -m pytest -q
 
+test-integration: sandbox
+	cd backend && .venv/bin/python -m pytest -q -m docker tests/integration
+
 lint:
 	cd backend && .venv/bin/python -m ruff check .
 
@@ -19,3 +22,12 @@ db:
 
 sandbox:
 	docker build -t infrapilot-sandbox:dev sandbox
+
+# Re-lock checkov's dependencies (with hashes) inside the pinned base image,
+# so the lock matches the image's Python and platform.
+SANDBOX_BASE = $(shell sed -n 's/^ARG BASE_IMAGE=//p' sandbox/Dockerfile)
+lock-sandbox:
+	docker run --rm -i $(SANDBOX_BASE) sh -c 'pip install -q --root-user-action=ignore pip-tools==7.7.0 >&2 \
+	  && cat > /tmp/r.in && pip-compile -q --generate-hashes --allow-unsafe --strip-extras --no-header \
+	  --output-file - /tmp/r.in' < sandbox/requirements.in > sandbox/requirements.txt.new
+	mv sandbox/requirements.txt.new sandbox/requirements.txt
