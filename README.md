@@ -1,7 +1,7 @@
 # InfraPilot
 
 Natural-language requirements to validated, policy-checked Terraform,
-delivered as a GitHub pull request after human approval.
+delivered as a GitHub pull request after human approval!
 
 Status: starter. See `TASKS.md` for the build order and `CLAUDE.md` for the
 rules coding agents must follow. Save the design document as
