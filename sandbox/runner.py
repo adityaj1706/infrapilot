@@ -7,7 +7,10 @@ can change what is executed.
 from __future__ import annotations
 
 import json
+import os
+import signal
 import subprocess
+import threading
 import time
 
 WORK = "/work"
@@ -29,28 +32,79 @@ STEPS: list[tuple[str, list[str], bool]] = [
     ),
 ]
 
-MAX_OUTPUT = 2_000_000  # bytes per stream, so a tool cannot flood the result
+# Per stream, measured as JSON-encoded size (escaping can grow a byte to 6),
+# so result.json stays under 4 steps x 2 streams x 2 MB = 16 MB, below the
+# host's 20 MB limit. Bytes past the cap are read and discarded while the
+# tool runs, never held in memory.
+MAX_OUTPUT = 2_000_000
+CHUNK = 65_536
 
 
-def run_step(name: str, argv: list[str]) -> dict:
+def _drain(stream, buf: bytearray, limit: int) -> None:
+    """Keep the first `limit` bytes of a pipe; read and drop the rest."""
+    while chunk := stream.read(CHUNK):
+        room = limit - len(buf)
+        if room > 0:
+            buf += chunk[:room]
+    stream.close()
+
+
+def bounded_text(raw: bytes, limit: int = MAX_OUTPUT) -> str:
+    """Decode `raw`, truncated so that json.dumps(result) is at most `limit` bytes."""
+    text = raw.decode("utf-8", "replace")
+    if len(json.dumps(text)) <= limit:
+        return text
+    lo, hi = 0, len(text)  # largest prefix whose encoding fits
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(json.dumps(text[:mid])) <= limit:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo]
+
+
+def run_step(name: str, argv: list[str], timeout_s: float = STEP_TIMEOUT_S) -> dict:
     started = time.monotonic()
+    out, err = bytearray(), bytearray()
     try:
-        proc = subprocess.run(  # noqa: S603 - argv list, no shell
-            argv, cwd=WORK, capture_output=True, timeout=STEP_TIMEOUT_S, check=False
+        # Own process group, so a timeout kills the tool and every child it
+        # spawned (e.g. the provider plugin), which also closes the pipes.
+        proc = subprocess.Popen(  # noqa: S603 - argv list, no shell
+            argv, cwd=WORK, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True
         )
-        code, out, err, timed_out = proc.returncode, proc.stdout, proc.stderr, False
-    except subprocess.TimeoutExpired as exc:
-        code, out, err, timed_out = -1, exc.stdout or b"", exc.stderr or b"", True
     except FileNotFoundError:
-        code, out, err, timed_out = -2, b"", f"{argv[0]} not installed".encode(), False
+        code, timed_out, err = -2, False, bytearray(f"{argv[0]} not installed".encode())
+    else:
+        readers = [
+            threading.Thread(target=_drain, args=(proc.stdout, out, MAX_OUTPUT), daemon=True),
+            threading.Thread(target=_drain, args=(proc.stderr, err, MAX_OUTPUT), daemon=True),
+        ]
+        for r in readers:
+            r.start()
+        try:
+            code, timed_out = proc.wait(timeout=timeout_s), False
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            code, timed_out = proc.wait(), True
+        for r in readers:
+            r.join(timeout=5)  # a detached grandchild could hold a pipe open
     return {
         "name": name,
-        "exit_code": code,
+        "exit_code": -1 if timed_out else code,
         "timed_out": timed_out,
         "duration_ms": int((time.monotonic() - started) * 1000),
-        "stdout": out[:MAX_OUTPUT].decode("utf-8", "replace"),
-        "stderr": err[:MAX_OUTPUT].decode("utf-8", "replace"),
+        "stdout": bounded_text(bytes(out)),
+        "stderr": bounded_text(bytes(err)),
     }
+
+
+def write_result(steps: list[dict]) -> None:
+    # Write then rename: the host sees a complete result.json or none at all.
+    tmp = f"{WORK}/.result.json.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({"schema": 1, "steps": steps}, fh)
+    os.replace(tmp, f"{WORK}/result.json")
 
 
 def main() -> None:
@@ -61,8 +115,7 @@ def main() -> None:
         # checkov exits 1 when it finds failed checks; that is data, not a crash.
         if stop_if_failed and step["exit_code"] != 0:
             break
-    with open(f"{WORK}/result.json", "w", encoding="utf-8") as fh:
-        json.dump({"schema": 1, "steps": results}, fh)
+    write_result(results)
 
 
 if __name__ == "__main__":

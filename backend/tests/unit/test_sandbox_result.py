@@ -9,7 +9,15 @@ import pytest
 import requests
 
 from app.sandbox import runner
-from app.sandbox.runner import SandboxError, SandboxResult, _build_archive, _run, parse_result
+from app.sandbox.runner import (
+    SandboxError,
+    SandboxResult,
+    _archive_bound,
+    _build_archive,
+    _read_result,
+    _run,
+    parse_result,
+)
 
 STEP = {
     "name": "validate",
@@ -72,18 +80,56 @@ def test_archive_members_owned_by_sandbox_user():
     assert all(m.uid == m.gid == 10001 and m.mode == 0o644 for m in members)
 
 
-def tar_of(name: str, data: bytes) -> list[bytes]:
+def tar_of(name: str, data: bytes, kind: bytes = tarfile.REGTYPE, extra: int = 0) -> bytes:
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w") as tar:
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tar:
         info = tarfile.TarInfo(name)
-        info.size = len(data)
-        tar.addfile(info, io.BytesIO(data))
-    return [buf.getvalue()]
+        info.type = kind
+        if kind == tarfile.SYMTYPE:
+            info.linkname = "/etc/passwd"
+        else:
+            info.size = len(data)
+        tar.addfile(info, io.BytesIO(data) if kind == tarfile.REGTYPE else None)
+        for i in range(extra):
+            more = tarfile.TarInfo(f"extra{i}")
+            tar.addfile(more, io.BytesIO(b""))
+        end = tar.offset
+    # Docker's tar ends with two zero blocks; Python pads to a 10 KiB record.
+    return buf.getvalue()[: end + 1024]
+
+
+class FakeClock:
+    """Stands in for time.monotonic; a hanging wait() advances it."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+@pytest.fixture(autouse=True)
+def clock(monkeypatch):
+    c = FakeClock()
+    monkeypatch.setattr(runner, "monotonic", c)
+    return c
 
 
 class FakeContainer:
-    def __init__(self, result: bytes | None, oom: bool = False, exit_code: int = 0, hang: bool = False):
+    def __init__(
+        self,
+        result: bytes | None,
+        oom: bool = False,
+        exit_code: int = 0,
+        hang: bool = False,
+        archive: bytes | None = None,
+        stat: dict | None = None,
+        clock: FakeClock | None = None,
+        wait_error_after: float | None = None,
+    ):
         self.result, self.hang = result, hang
+        self.archive, self.stat = archive, stat
+        self.clock, self.wait_error_after = clock, wait_error_after
         self.status = "running" if hang else "exited"
         self.attrs = {"State": {"OOMKilled": oom, "ExitCode": exit_code}}
         self.killed = False
@@ -94,6 +140,10 @@ class FakeContainer:
 
     def wait(self, timeout):
         if self.hang:
+            # Real docker-py: ConnectionError after `timeout` seconds; a broken
+            # connection can raise the same error earlier.
+            if self.clock is not None:
+                self.clock.now += timeout if self.wait_error_after is None else self.wait_error_after
             raise requests.exceptions.ConnectionError("read timed out")
 
     def reload(self):
@@ -103,9 +153,12 @@ class FakeContainer:
         self.killed, self.status = True, "exited"
 
     def get_archive(self, path):
-        if self.result is None:
+        if self.result is None and self.archive is None:
             raise docker.errors.NotFound("no such file")
-        return iter(tar_of("result.json", self.result)), {"size": len(self.result)}
+        archive = self.archive if self.archive is not None else tar_of("result.json", self.result)
+        stat = self.stat or {"name": "result.json", "size": len(self.result or b""), "linkTarget": ""}
+        # Split into chunks like the real stream.
+        return (archive[i : i + 4096] for i in range(0, len(archive), 4096)), stat
 
     def logs(self, tail):
         return b"".join(f"line {i}\n".encode() for i in range(200))[-tail * 9 :]
@@ -115,10 +168,26 @@ def test_run_returns_parsed_result():
     assert _run(FakeContainer(GOOD), timeout_s=5).steps[0].name == "validate"
 
 
-def test_run_timeout_kills_and_reports():
-    c = FakeContainer(None, hang=True)
+def test_run_timeout_kills_and_reports(clock):
+    c = FakeContainer(None, hang=True, clock=clock)
     result = _run(c, timeout_s=1)
     assert c.killed and result.timed_out and result.steps == []
+
+
+def test_run_early_connection_error_is_not_a_timeout(clock):
+    # Connection dropped after 0.2 s of a 5 s budget, container still running.
+    c = FakeContainer(None, hang=True, clock=clock, wait_error_after=0.2)
+    with pytest.raises(requests.exceptions.ConnectionError):
+        _run(c, timeout_s=5)
+    assert not c.killed
+
+
+def test_run_exit_at_deadline_reads_result(clock):
+    # wait() timed out, but the container finished just in time.
+    c = FakeContainer(GOOD, hang=True, clock=clock)
+    c.reload = lambda: setattr(c, "status", "exited")
+    result = _run(c, timeout_s=1)
+    assert not c.killed and not result.timed_out and result.steps[0].name == "validate"
 
 
 def test_run_oom_without_result_says_memory_limit():
@@ -145,8 +214,8 @@ def test_run_flags_oom_when_result_present():
     assert _run(FakeContainer(GOOD, oom=True), timeout_s=5).oom_killed is True
 
 
-def test_run_daemon_failure_is_not_a_timeout():
-    c = FakeContainer(None, hang=True)
+def test_run_daemon_failure_is_not_a_timeout(clock):
+    c = FakeContainer(None, hang=True, clock=clock)
 
     def broken_reload():
         raise requests.exceptions.ConnectionError("daemon gone")
@@ -169,3 +238,40 @@ def test_log_tail_is_size_capped():
 
 def test_result_model_constructible_for_timeouts():
     assert SandboxResult(schema_version=1, steps=[], timed_out=True).timed_out
+
+
+NO_LINK = {"size": 0, "linkTarget": ""}
+
+
+@pytest.mark.parametrize(
+    ("archive", "stat", "match"),
+    [
+        (tar_of("result.json", b"", tarfile.SYMTYPE), {"size": 11, "linkTarget": "/x"}, "not a regular"),
+        (tar_of("result.json", b"", tarfile.SYMTYPE), NO_LINK, "unexpected archive member"),
+        (tar_of("result.json", b"", tarfile.DIRTYPE), NO_LINK, "unexpected archive member"),
+        (tar_of("result.json", b"", tarfile.FIFOTYPE), NO_LINK, "unexpected archive member"),
+        (tar_of("other.json", GOOD), {"size": len(GOOD), "linkTarget": ""}, "unexpected archive member"),
+        (tar_of("result.json", GOOD, extra=1), {"size": len(GOOD), "linkTarget": ""}, "2 members"),
+        (tar_of("result.json", GOOD), {"size": 5, "linkTarget": ""}, "unexpected archive member"),
+        (tar_of("result.json", b"x" * 10_000), {"size": 5, "linkTarget": ""}, "exceeds"),
+        (b"not a tar" * 100, {"size": 10, "linkTarget": ""}, "unreadable"),
+        (tar_of("result.json", GOOD), {"size": runner.MAX_RESULT_BYTES + 1, "linkTarget": ""}, "too large"),
+    ],
+    ids=["symlink-stat", "symlink-member", "directory", "fifo", "wrong-name", "extra-member",
+         "size-mismatch", "stream-over-bound", "garbage", "too-large"],
+)
+def test_read_result_rejects_unexpected_archives(archive, stat, match):
+    c = FakeContainer(None, archive=archive, stat=stat)
+    with pytest.raises(SandboxError, match=match):
+        _read_result(c)
+
+
+@pytest.mark.parametrize("size", [0, 1, 511, 512, 513, 100_000])
+def test_archive_bound_covers_a_real_single_file_tar(size):
+    # Docker's measured sizes: 512 + data padded to 512 + 1024 (e.g. 513 -> 2560).
+    docker_size = 512 + -(-size // 512) * 512 + 1024
+    assert docker_size <= _archive_bound(size) <= docker_size + 1024
+
+
+def test_read_result_returns_bytes_for_valid_archive():
+    assert _read_result(FakeContainer(GOOD)) == GOOD

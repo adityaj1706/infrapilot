@@ -17,7 +17,9 @@ from app.sandbox.runner import (
     CONTAINER_KWARGS,
     SANDBOX_IMAGE,
     WORKDIR,
+    SandboxError,
     _build_archive,
+    _read_result,
     run_sandbox,
 )
 from app.spec.models import InfraSpec
@@ -147,6 +149,10 @@ def test_container_settings_applied(client):
         assert host["NanoCpus"] == 1_000_000_000 and host["PidsLimit"] == 256
         assert not host.get("Binds") and not host.get("Mounts") and not c.attrs["Mounts"]
         assert c.attrs["Config"]["User"] == "10001:10001"
+        # Docker never forwards the caller's environment; the container gets
+        # exactly the image's variables and nothing added on top.
+        image_env = client.images.get(SANDBOX_IMAGE).attrs["Config"]["Env"]
+        assert sorted(c.attrs["Config"]["Env"]) == sorted(image_env)
     finally:
         c.remove(force=True)
     code, out, _ = run_command(
@@ -154,6 +160,52 @@ def test_container_settings_applied(client):
         ["python", "-c", "import os; print(os.getuid(), os.path.exists('/var/run/docker.sock'))"],
     )
     assert out.split() == ["10001", "False"]
+
+
+def test_runtime_identity_and_env(client):
+    probe = (
+        "import json, os; print(json.dumps({'ids': [os.getuid(), os.geteuid(), os.getgid()],"
+        " 'groups': os.getgroups(), 'env': sorted(os.environ),"
+        " 'caps': [l for l in open('/proc/self/status') if l.startswith(('CapEff', 'NoNewPrivs'))]}))"
+    )
+    code, out, err = run_command(client, ["python", "-c", probe])
+    assert code == 0, err
+    got = json.loads(out)
+    assert got["ids"] == [10001, 10001, 10001] and got["groups"] in ([], [10001])
+    assert "CapEff:\t0000000000000000\n" in got["caps"] and "NoNewPrivs:\t1\n" in got["caps"]
+    allowed = {
+        "PATH", "LANG", "GPG_KEY", "PYTHON_VERSION", "PYTHON_SHA256", "HOME", "HOSTNAME",
+        "TF_CLI_CONFIG_FILE", "TF_IN_AUTOMATION", "CHECKPOINT_DISABLE", "CKV_SKIP_PACKAGE_UPDATE_CHECK",
+    }
+    assert set(got["env"]) <= allowed, set(got["env"]) - allowed
+
+
+@pytest.mark.parametrize(
+    ("make_result", "match"),
+    [
+        ("ln -s /etc/passwd /work/result.json", "not a regular file"),
+        ("mkdir /work/result.json", "unexpected archive member"),
+        ("mkfifo /work/result.json", "unexpected archive member"),
+    ],
+    ids=["symlink", "directory", "fifo"],
+)
+def test_untrusted_result_types_rejected(client, make_result, match):
+    c = client.containers.create(**{**CONTAINER_KWARGS, "entrypoint": ["sh", "-c", make_result]})
+    try:
+        c.start()
+        assert c.wait(timeout=RUN_TIMEOUT_S)["StatusCode"] == 0
+        with pytest.raises(SandboxError, match=match):
+            _read_result(c)
+    finally:
+        c.remove(force=True)
+
+
+def test_mirror_serves_only_the_aws_provider(client):
+    other = 'terraform {\n  required_providers {\n    random = { source = "hashicorp/random" }\n  }\n}\n'
+    result = run_sandbox({"versions.tf": other}, RUN_TIMEOUT_S)
+    assert [s.name for s in result.steps] == ["fmt", "init"]
+    assert result.steps[-1].exit_code != 0
+    assert "hashicorp/random" in result.steps[-1].stderr
 
 
 # Checkov makes no network calls at all (not merely blocked ones): Python

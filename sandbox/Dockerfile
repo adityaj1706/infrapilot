@@ -4,8 +4,13 @@
 # Two stages: the builder has curl/unzip and network access to fetch and
 # verify terraform and the provider; the final image gets only the results.
 
+# Base image pinned by digest (multi-arch index of python:3.12-slim, resolved
+# 2026-11-27), so a re-pushed tag cannot change what we build on.
+# Update: docker buildx imagetools inspect python:3.12-slim
+ARG BASE_IMAGE=python:3.12-slim@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b
+
 # ---- builder ---------------------------------------------------------------
-FROM python:3.12-slim AS builder
+FROM ${BASE_IMAGE} AS builder
 
 ARG TERRAFORM_VERSION=1.17.2
 # SHA256 of terraform_${TERRAFORM_VERSION}_linux_amd64.zip, copied from
@@ -45,7 +50,7 @@ RUN printf 'terraform {\n  required_providers {\n    aws = {\n      source  = "h
  && rm -rf /tmp/packed /tmp/seed
 
 # ---- final -----------------------------------------------------------------
-FROM python:3.12-slim
+FROM ${BASE_IMAGE}
 
 ARG CHECKOV_VERSION=3.4.11
 

@@ -12,6 +12,7 @@ import json
 import logging
 import re
 import tarfile
+from time import monotonic
 from typing import Literal
 
 import docker
@@ -48,8 +49,10 @@ CONTAINER_KWARGS: dict = {
 
 # Names become tar member paths; this keeps them flat inside /work.
 FILE_NAME = re.compile(r"^[A-Za-z0-9_-]+\.tf$")
-# The in-container runner caps each stream at 2 MB (4 steps x 2 streams).
+# The in-container runner caps each stream's JSON-encoded size at 2 MB
+# (4 steps x 2 streams = 16 MB), so a valid result always fits.
 MAX_RESULT_BYTES = 20_000_000
+TAR_BLOCK = 512
 LOG_TAIL_LINES = 50
 MAX_LOG_BYTES = 8_000
 
@@ -133,15 +136,20 @@ def _build_archive(files: dict[str, str]) -> bytes:
 def _run(container: Container, timeout_s: int) -> SandboxResult:
     """Start the created container and turn its outcome into a result."""
     container.start()
+    started = monotonic()
     try:
         container.wait(timeout=timeout_s)
     except (requests.exceptions.ReadTimeout, requests.exceptions.ConnectionError):
-        # docker-py 7.x raises ConnectionError on a read timeout. A real daemon
-        # failure makes reload() raise too, so it is not mistaken for a timeout.
-        container.reload()
+        # docker-py 7.x raises ConnectionError for a read timeout as well as for
+        # a broken connection. Only one that arrives after timeout_s can be the
+        # timeout; an earlier one is a daemon/connection failure and propagates.
+        if monotonic() - started < timeout_s:
+            raise
+        container.reload()  # raises if the daemon is gone
         if container.status == "running":
             container.kill()
             return SandboxResult(schema_version=1, steps=[], timed_out=True)
+        # Otherwise it exited right at the deadline: read its result normally.
 
     container.reload()
     state = container.attrs["State"]
@@ -161,20 +169,43 @@ def _read_result(container: Container) -> bytes | None:
         stream, stat = container.get_archive(RESULT_PATH)
     except docker.errors.NotFound:
         return None
-    if stat.get("size", 0) > MAX_RESULT_BYTES:
-        raise SandboxError(f"result.json too large ({stat['size']} bytes){_logs(container)}")
+    # The container's contents are untrusted: a compromised tool could swap
+    # result.json for a symlink, directory or huge file.
+    size = stat.get("size")
+    if stat.get("linkTarget") or not isinstance(size, int) or size < 0:
+        raise SandboxError(f"result.json is not a regular file: {stat}{_logs(container)}")
+    if size > MAX_RESULT_BYTES:
+        raise SandboxError(f"result.json too large ({size} bytes){_logs(container)}")
     buf = io.BytesIO()
+    limit = _archive_bound(size)
     for chunk in stream:
         buf.write(chunk)
-        if buf.tell() > MAX_RESULT_BYTES + 1_000_000:  # allow for tar headers
-            raise SandboxError("result.json archive too large")
+        if buf.tell() > limit:
+            raise SandboxError(f"result.json archive exceeds {limit} bytes for a {size}-byte file")
     buf.seek(0)
-    with tarfile.open(fileobj=buf) as tar:
-        member = tar.next()
-        fh = tar.extractfile(member) if member else None
-        if fh is None:
-            raise SandboxError("result.json archive is empty or not a file")
-        return fh.read()
+    try:
+        with tarfile.open(fileobj=buf) as tar:
+            members = tar.getmembers()
+            if len(members) != 1:
+                raise SandboxError(f"result.json archive has {len(members)} members")
+            member = members[0]
+            if member.name != "result.json" or not member.isreg() or member.size != size:
+                raise SandboxError(f"unexpected archive member {member.name!r} (type {member.type!r})")
+            fh = tar.extractfile(member)
+            assert fh is not None  # guaranteed for a regular file
+            return fh.read()
+    except tarfile.TarError as exc:
+        raise SandboxError(f"result.json archive unreadable: {exc}") from exc
+
+
+def _archive_bound(size: int) -> int:
+    """Largest tar the daemon can send for one file of `size` bytes.
+
+    Measured: header block + data padded to whole blocks + two end blocks.
+    One PAX header (two blocks) is allowed in case the daemon emits one.
+    """
+    data = -(-size // TAR_BLOCK) * TAR_BLOCK
+    return TAR_BLOCK + data + 2 * TAR_BLOCK + 2 * TAR_BLOCK
 
 
 def _logs(container: Container) -> str:
