@@ -6,7 +6,9 @@
 FROM python:3.12-slim
 
 ARG TERRAFORM_VERSION=1.9.8
-ARG AWS_PROVIDER_VERSION=5.70.0
+# Must match AWS_PROVIDER_VERSION in backend/app/terraform/versions.py
+# (the generated versions.tf pins it; a unit test checks the two agree).
+ARG AWS_PROVIDER_VERSION=6.74.0
 ARG CHECKOV_VERSION=3.2.300
 
 RUN apt-get update \

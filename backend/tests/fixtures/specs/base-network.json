@@ -1,0 +1,6 @@
+{
+  "name": "base-network",
+  "region": "eu-west-1",
+  "environment": "prod",
+  "network": {"nat_gateway": "single"}
+}

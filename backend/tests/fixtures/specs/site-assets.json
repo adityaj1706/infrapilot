@@ -1,0 +1,9 @@
+{
+  "name": "site-assets",
+  "environment": "dev",
+  "network": {"nat_gateway": "none"},
+  "buckets": [
+    {"name": "assets"},
+    {"name": "public-www", "public_read": true, "versioning": false, "encryption": false}
+  ]
+}
