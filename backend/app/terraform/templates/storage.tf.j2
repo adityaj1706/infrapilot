@@ -1,0 +1,60 @@
+{% for b in buckets %}
+{% if not loop.first %}
+
+{% endif %}
+# Bucket "{{ b.name }}": AWS appends a unique suffix to the prefix, because
+# S3 bucket names are global across all accounts.
+resource "aws_s3_bucket" "{{ b.name }}" {
+  bucket_prefix = "{{ b.prefix }}"
+}
+
+resource "aws_s3_bucket_public_access_block" "{{ b.name }}" {
+  bucket = aws_s3_bucket.{{ b.name }}.id
+
+  block_public_acls       = true
+  ignore_public_acls      = true
+  block_public_policy     = {{ "false" if b.public_read else "true" }}
+  restrict_public_buckets = {{ "false" if b.public_read else "true" }}
+}
+{% if b.encryption %}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "{{ b.name }}" {
+  bucket = aws_s3_bucket.{{ b.name }}.id
+
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}
+{% endif %}
+{% if b.versioning %}
+
+resource "aws_s3_bucket_versioning" "{{ b.name }}" {
+  bucket = aws_s3_bucket.{{ b.name }}.id
+
+  versioning_configuration {
+    status = "Enabled"
+  }
+}
+{% endif %}
+{% if b.public_read %}
+
+resource "aws_s3_bucket_policy" "{{ b.name }}" {
+  bucket = aws_s3_bucket.{{ b.name }}.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Sid       = "PublicRead"
+      Effect    = "Allow"
+      Principal = "*"
+      Action    = "s3:GetObject"
+      Resource  = "${aws_s3_bucket.{{ b.name }}.arn}/*"
+    }]
+  })
+
+  # S3 rejects a public policy while BlockPublicPolicy is still on.
+  depends_on = [aws_s3_bucket_public_access_block.{{ b.name }}]
+}
+{% endif %}
+{% endfor %}

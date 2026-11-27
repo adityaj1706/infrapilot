@@ -1,0 +1,11 @@
+provider "aws" {
+  region = "{{ spec.region }}"
+
+  default_tags {
+    tags = {
+      Project     = "{{ spec.name }}"
+      Environment = "{{ spec.environment }}"
+      ManagedBy   = "infrapilot"
+    }
+  }
+}
