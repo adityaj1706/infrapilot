@@ -1,4 +1,4 @@
-.PHONY: install test lint db sandbox
+.PHONY: install test test-integration lint db sandbox
 
 VENV := backend/.venv
 PY := $(VENV)/bin/python
@@ -10,6 +10,9 @@ install:
 
 test:
 	cd backend && .venv/bin/python -m pytest -q
+
+test-integration: sandbox
+	cd backend && .venv/bin/python -m pytest -q -m docker tests/integration
 
 lint:
 	cd backend && .venv/bin/python -m ruff check .

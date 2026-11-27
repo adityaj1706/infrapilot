@@ -1,41 +1,68 @@
 # Sandbox image: terraform + checkov with the AWS provider baked in, so
 # containers can run with --network none.
 #
-# UNTESTED starter. Task 3: confirm the current stable versions, build, and
-# prove `terraform init -backend=false` works without network.
-FROM python:3.12-slim
+# Two stages: the builder has curl/unzip and network access to fetch and
+# verify terraform and the provider; the final image gets only the results.
 
-ARG TERRAFORM_VERSION=1.9.8
+# ---- builder ---------------------------------------------------------------
+FROM python:3.12-slim AS builder
+
+ARG TERRAFORM_VERSION=1.17.2
+# SHA256 of terraform_${TERRAFORM_VERSION}_linux_amd64.zip, copied from
+# HashiCorp's SHA256SUMS after checking that file's GPG signature against
+# HashiCorp's key (fingerprint C874 011F 0AB4 0511 0D02 1055 3436 5D94 72D7 468F).
+ARG TERRAFORM_SHA256=e6f16b2f0b137ee5729caa8c4e79a3bae4ee261acd198a1fcfa8584a6296605b
 # Must match AWS_PROVIDER_VERSION in backend/app/terraform/versions.py
 # (the generated versions.tf pins it; a unit test checks the two agree).
 ARG AWS_PROVIDER_VERSION=6.74.0
-ARG CHECKOV_VERSION=3.2.300
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends curl unzip ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
-# TODO(Task 3): verify the download against HashiCorp's published SHA256SUMS.
-RUN curl -fsSLo /tmp/tf.zip \
-      "https://releases.hashicorp.com/terraform/${TERRAFORM_VERSION}/terraform_${TERRAFORM_VERSION}_linux_amd64.zip" \
- && unzip /tmp/tf.zip terraform -d /usr/local/bin \
- && rm /tmp/tf.zip
+# The download must match both the pinned hash and HashiCorp's published
+# SHA256SUMS; a mismatch with either fails the build.
+WORKDIR /tmp/tf
+RUN base="https://releases.hashicorp.com/terraform/${TERRAFORM_VERSION}" \
+ && zip="terraform_${TERRAFORM_VERSION}_linux_amd64.zip" \
+ && curl -fsSLO "${base}/${zip}" \
+ && curl -fsSLO "${base}/terraform_${TERRAFORM_VERSION}_SHA256SUMS" \
+ && grep " ${zip}\$" "terraform_${TERRAFORM_VERSION}_SHA256SUMS" | sha256sum -c - \
+ && echo "${TERRAFORM_SHA256}  ${zip}" | sha256sum -c - \
+ && unzip "${zip}" terraform -d /usr/local/bin \
+ && rm -rf /tmp/tf
+
+# Fetch exactly one provider version (terraform checks the registry's
+# signed checksums), then convert the packed mirror (zips) into the unpacked
+# layout. With an unpacked mirror, `terraform init` symlinks the provider
+# into .terraform instead of extracting ~700 MB into /work on every run.
+WORKDIR /tmp/seed
+RUN printf 'terraform {\n  required_providers {\n    aws = {\n      source  = "hashicorp/aws"\n      version = "%s"\n    }\n  }\n}\n' "${AWS_PROVIDER_VERSION}" > versions.tf \
+ && terraform providers mirror -platform=linux_amd64 /tmp/packed \
+ && dest="/opt/mirror/registry.terraform.io/hashicorp/aws/${AWS_PROVIDER_VERSION}/linux_amd64" \
+ && mkdir -p "${dest}" \
+ && unzip -q "/tmp/packed/registry.terraform.io/hashicorp/aws/terraform-provider-aws_${AWS_PROVIDER_VERSION}_linux_amd64.zip" -d "${dest}" \
+ && rm -rf /tmp/packed /tmp/seed
+
+# ---- final -----------------------------------------------------------------
+FROM python:3.12-slim
+
+ARG CHECKOV_VERSION=3.4.11
 
 RUN pip install --no-cache-dir "checkov==${CHECKOV_VERSION}"
 
-# Build a filesystem mirror containing exactly one provider version.
-# The generated versions.tf must pin the same version.
-RUN mkdir -p /opt/mirror /tmp/seed \
- && printf 'terraform {\n  required_providers {\n    aws = {\n      source  = "hashicorp/aws"\n      version = "%s"\n    }\n  }\n}\n' "${AWS_PROVIDER_VERSION}" > /tmp/seed/versions.tf \
- && cd /tmp/seed \
- && terraform providers mirror /opt/mirror \
- && rm -rf /tmp/seed
+COPY --from=builder /usr/local/bin/terraform /usr/local/bin/terraform
+COPY --from=builder /opt/mirror /opt/mirror
 
-# Tell terraform to install providers only from the mirror, never the network.
+# Terraform installs providers only from the mirror, never the network.
+# CHECKPOINT_DISABLE: no terraform version/alert check.
+# CKV_SKIP_PACKAGE_UPDATE_CHECK: no checkov PyPI version check (read from
+# checkov's source, common/util/env_vars_config.py; not in --help).
 COPY terraformrc /etc/terraformrc
 ENV TF_CLI_CONFIG_FILE=/etc/terraformrc \
     TF_IN_AUTOMATION=1 \
-    CHECKPOINT_DISABLE=1
+    CHECKPOINT_DISABLE=1 \
+    CKV_SKIP_PACKAGE_UPDATE_CHECK=true
 
 COPY runner.py /opt/runner.py
 

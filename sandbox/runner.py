@@ -3,8 +3,6 @@
 Runs a hard-coded tool sequence over /work and writes /work/result.json.
 Takes no arguments and reads no environment: nothing from a user or an LLM
 can change what is executed.
-
-UNTESTED in a container: verify in Task 3.
 """
 from __future__ import annotations
 
@@ -22,7 +20,11 @@ STEPS: list[tuple[str, list[str], bool]] = [
     ("validate", ["terraform", "validate", "-json"], True),
     (
         "checkov",
-        ["checkov", "-d", ".", "--framework", "terraform", "--output", "json", "--quiet", "--compact"],
+        [
+            "checkov", "-d", ".", "--framework", "terraform", "--output", "json", "--quiet", "--compact",
+            # Offline: no Prisma Cloud downloads, no external module fetches.
+            "--skip-download", "--download-external-modules", "false",
+        ],
         False,
     ),
 ]
