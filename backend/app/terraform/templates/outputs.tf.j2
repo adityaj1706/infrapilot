@@ -19,3 +19,17 @@ output "bucket_{{ b.name | replace("-", "_") }}_arn" {
   value = aws_s3_bucket.{{ b.name }}.arn
 }
 {% endfor %}
+{% for d in databases %}
+
+output "database_{{ d.db.name | replace("-", "_") }}_address" {
+  value = aws_db_instance.{{ d.db.name }}.address
+}
+
+output "database_{{ d.db.name | replace("-", "_") }}_port" {
+  value = aws_db_instance.{{ d.db.name }}.port
+}
+
+output "database_{{ d.db.name | replace("-", "_") }}_secret_arn" {
+  value = aws_db_instance.{{ d.db.name }}.master_user_secret[0].secret_arn
+}
+{% endfor %}

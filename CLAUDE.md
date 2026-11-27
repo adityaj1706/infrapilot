@@ -64,6 +64,8 @@ make test        unit tests (no Docker, no network)
 make lint        ruff
 make db          start PostgreSQL
 make sandbox     build the sandbox image
+make test-integration  build the image, run Docker tests (marker: docker)
+make lock-sandbox      re-lock checkov deps with hashes (sandbox/requirements.txt)
 ```
 
 ## Stack (fixed)
@@ -74,6 +76,8 @@ TypeScript, Tailwind, TanStack Query.
 
 ## Status of this starter
 
-Tested: `app/spec`, `app/runs/states.py`, `app/findings/models.py`.
-Not yet tested (verify in Task 3): `sandbox/Dockerfile`, `sandbox/runner.py`
-inside a container, pinned tool versions.
+Tested: `app/spec`, `app/runs/states.py`, `app/findings/models.py`,
+`app/terraform` (golden tests, including the database template),
+`app/sandbox` and `sandbox/` (unit tests, plus Docker integration tests via
+`make test-integration`, not run in CI).
+Sandbox known gap: writable root filesystem and no total disk quota (P1).

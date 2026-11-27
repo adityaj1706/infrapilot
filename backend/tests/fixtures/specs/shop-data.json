@@ -1,0 +1,18 @@
+{
+  "name": "shop-data",
+  "region": "us-west-2",
+  "environment": "staging",
+  "network": {"nat_gateway": "none"},
+  "databases": [
+    {
+      "name": "orders",
+      "engine_version": "15",
+      "instance_class": "db.t4g.small",
+      "storage_gb": 50,
+      "multi_az": true,
+      "backup_days": 14,
+      "deletion_protection": true
+    }
+  ],
+  "buckets": [{"name": "uploads"}]
+}

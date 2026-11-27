@@ -10,10 +10,30 @@ import hashlib
 import json
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
 NAME_PATTERN = r"^[a-z][a-z0-9-]{1,30}$"
-Name = Annotated[str, Field(pattern=NAME_PATTERN)]
+# S3 rejects bucket names that start with these; names become bucket prefixes.
+RESERVED_NAME_PREFIXES = ("xn--", "sthree-", "amzn-s3-demo-")
+
+
+def _aws_name_rules(value: str) -> str:
+    """Rules AWS applies to the names built from spec names.
+
+    RDS identifiers and snapshot names may not contain "--" or end with "-",
+    and S3 reserves some bucket name prefixes. Enforcing them here means every
+    valid spec renders: the renderer never has to reject or rewrite a name.
+    """
+    if "--" in value:
+        raise ValueError("name must not contain consecutive hyphens ('--')")
+    if value.endswith("-"):
+        raise ValueError("name must not end with a hyphen")
+    if value.startswith(RESERVED_NAME_PREFIXES):
+        raise ValueError(f"name must not start with an S3-reserved prefix {RESERVED_NAME_PREFIXES}")
+    return value
+
+
+Name = Annotated[str, Field(pattern=NAME_PATTERN), AfterValidator(_aws_name_rules)]
 ShortText = Annotated[str, Field(min_length=1, max_length=300)]
 
 

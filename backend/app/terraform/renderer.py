@@ -16,12 +16,19 @@ from app.terraform.versions import AWS_PROVIDER_VERSION, TERRAFORM_REQUIRED_VERS
 TEMPLATE_DIR = Path(__file__).parent / "templates"
 
 # Every file the renderer can emit, in output order.
-OUTPUT_FILES = ("versions.tf", "providers.tf", "network.tf", "storage.tf", "outputs.tf")
+OUTPUT_FILES = (
+    "versions.tf",
+    "providers.tf",
+    "network.tf",
+    "database.tf",
+    "storage.tf",
+    "outputs.tf",
+)
 
 # AWS limit for bucket_prefix; Terraform appends a 26-character unique suffix.
 BUCKET_PREFIX_MAX = 37
-# S3 rejects bucket names starting with these (AWS bucket naming rules).
-RESERVED_BUCKET_PREFIXES = ("xn--", "sthree-", "amzn-s3-demo-")
+# AWS limit for an RDS DB instance identifier.
+DB_IDENTIFIER_MAX = 63
 
 # Autoescape is for HTML. The output is HCL, and every value reaching a template
 # is an enum, a bounded int, or matches NAME_PATTERN, so nothing needs escaping.
@@ -35,28 +42,42 @@ _env = Environment(
 )
 
 
+def _shorten(base: str, max_len: int) -> str:
+    """Return `base`, or a truncated form with a hash, at most `max_len` chars.
+
+    The hash is of the full name, so two long names that share a beginning
+    still give different results. Spec names contain no "--" and do not end
+    in "-", so neither does the result.
+    """
+    if len(base) <= max_len:
+        return base
+    digest = hashlib.sha256(base.encode()).hexdigest()[:8]
+    head = base[: max_len - len(digest) - 1].rstrip("-")
+    return f"{head}-{digest}"
+
+
 def bucket_prefix(project: str, environment: str, bucket: str) -> str:
     """Return a bucket_prefix of at most 37 characters, ending in '-'.
 
     Terraform adds a unique suffix at apply time, which gives global uniqueness
     without the random provider and keeps the rendered output deterministic.
-    Long names are truncated and given a hash of the full name, so two buckets
-    in one spec cannot end up with the same prefix.
     """
-    base = f"{project}-{environment}-{bucket}"
-    if base.startswith(RESERVED_BUCKET_PREFIXES):
-        raise ValueError(f"bucket prefix '{base}' starts with a prefix reserved by S3")
-    if len(base) + 1 <= BUCKET_PREFIX_MAX:
-        return f"{base}-"
-    digest = hashlib.sha256(base.encode()).hexdigest()[:8]
-    head = base[: BUCKET_PREFIX_MAX - len(digest) - 2].rstrip("-")
-    return f"{head}-{digest}-"
+    return _shorten(f"{project}-{environment}-{bucket}", BUCKET_PREFIX_MAX - 1) + "-"
+
+
+def db_identifier(project: str, environment: str, database: str) -> str:
+    """Return a fixed RDS identifier of at most 63 characters.
+
+    A fixed name (not identifier_prefix) lets the final snapshot name be
+    derived from it in the template.
+    """
+    return _shorten(f"{project}-{environment}-{database}", DB_IDENTIFIER_MAX)
 
 
 def render(spec: InfraSpec) -> dict[str, str]:
     """Map output file name to file content for the given spec."""
-    if spec.services or spec.databases:
-        raise NotImplementedError("service and database templates are not implemented yet")
+    if spec.services:
+        raise NotImplementedError("the service template is not implemented yet")
 
     buckets = [
         {
@@ -68,9 +89,14 @@ def render(spec: InfraSpec) -> dict[str, str]:
         }
         for b in spec.buckets
     ]
+    databases = [
+        {"db": d, "identifier": db_identifier(spec.name, spec.environment, d.name)}
+        for d in spec.databases
+    ]
     context = {
         "spec": spec,
         "buckets": buckets,
+        "databases": databases,
         "aws_provider_version": AWS_PROVIDER_VERSION,
         "terraform_required_version": TERRAFORM_REQUIRED_VERSION,
     }
@@ -78,6 +104,8 @@ def render(spec: InfraSpec) -> dict[str, str]:
     files: dict[str, str] = {}
     for name in OUTPUT_FILES:
         if name == "storage.tf" and not buckets:
+            continue
+        if name == "database.tf" and not databases:
             continue
         files[name] = _env.get_template(f"{name}.j2").render(context)
     return files
