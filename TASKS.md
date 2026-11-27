@@ -80,3 +80,10 @@ Accept: the example prompt in the browser reaches READY. Week-2 demo.
 ## Weeks 3 to 5
 Write these tasks at the end of week 2 from blueprint section 13, in the
 same format: scope, files, acceptance check.
+
+Carry-over from Task 4, for the generated-README task: the generated
+`README.md` must explain the database final snapshot (always taken, named
+`<identifier>-final-<creation time>`, kept by AWS and billed until deleted),
+how to delete an old final snapshot before destroying a recreated database
+again, and that `deletion_protection` must be applied as `false` before
+`terraform destroy`.

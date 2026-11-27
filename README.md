@@ -18,3 +18,6 @@ make test
 
 It never runs `terraform plan` or `apply` and holds no AWS credentials.
 Output is statically validated, not proven deployable.
+Behaviour that only a real apply shows is not verified, for example the
+final snapshot name used on destroy, or whether AWS accepts the database
+username and storage settings.
