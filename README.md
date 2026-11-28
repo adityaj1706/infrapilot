@@ -41,6 +41,9 @@ Output: /home/lenovo/infrapilot/out/shop-data
 `--out` must be a new or empty directory; the CLI never overwrites or
 deletes anything. The folder gets the `.tf` files and `result.json`, the
 sandbox's raw result (every step's exit code, duration and output).
+Output files are kept on every exit code except when the spec is invalid or
+unsupported, or `--out` is refused; on 1 and 3 they are kept for inspection.
+`out/` is git-ignored.
 
 | Exit code | Meaning |
 |---|---|

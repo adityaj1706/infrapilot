@@ -4,6 +4,7 @@ from pathlib import Path
 
 import docker.errors
 import pytest
+import requests
 
 from app import cli
 from app.sandbox.runner import SandboxError, SandboxResult, StepResult
@@ -113,7 +114,10 @@ def test_terraform_step_failure_exits_1(tmp_path, capsys, fake_sandbox, steps, f
     code, stdout, _ = run(capsys, SHOP, tmp_path / "o")
     assert code == 1
     assert f"Terraform validation FAILED: {failed}" in stdout
-    assert (tmp_path / "o" / "result.json").exists()
+    # Kept for inspection: every rendered file plus the result.
+    assert sorted(p.name for p in (tmp_path / "o").iterdir()) == sorted(
+        [p.name for p in GOLDEN.glob("*.tf")] + ["result.json"]
+    )
 
 
 # --- exit 2 ---------------------------------------------------------------
@@ -186,6 +190,33 @@ def test_missing_out_argument_is_usage_error(capsys):
     assert exc.value.code == 2
 
 
+def test_out_under_a_file_exits_2_without_traceback(tmp_path, capsys, fake_sandbox):
+    (tmp_path / "file").write_text("x")
+    out = tmp_path / "file" / "sub"
+    code, _, stderr = run(capsys, SHOP, out)
+    assert code == 2
+    assert f"cannot write {out}" in stderr and "Traceback" not in stderr
+    assert fake_sandbox.calls == []
+
+
+@pytest.mark.parametrize("failing", ["database.tf", "result.json"])
+def test_write_error_exits_2_with_path_and_reason(tmp_path, capsys, fake_sandbox, monkeypatch, failing):
+    real_write = Path.write_text
+
+    def write_text(self, *args, **kwargs):
+        if self.name == failing:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_write(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", write_text)
+    out = tmp_path / "o"
+    code, _, stderr = run(capsys, SHOP, out)
+    assert code == 2
+    assert stderr.strip() == f"error: cannot write {out / failing}: Permission denied"
+    assert (out / "versions.tf").exists()  # earlier files stay: no atomic publish
+    assert len(fake_sandbox.calls) == (failing == "result.json")
+
+
 # --- exit 3 ---------------------------------------------------------------
 
 
@@ -194,16 +225,18 @@ def test_missing_out_argument_is_usage_error(capsys):
     [
         (SandboxError("result.json missing"), "sandbox failed: result.json missing"),
         (docker.errors.DockerException("daemon not running"), "Docker unavailable"),
+        (requests.exceptions.ConnectionError("connection aborted"), "Docker unavailable or failed"),
         (result(timed_out=True), "exceeded 120s"),
         (result(step("fmt"), step("init"), step("validate"), oom_killed=True), "out of memory"),
         (result(step("fmt"), step("init"), step("validate", -1, timed_out=True)), "Terraform step timed out"),
     ],
-    ids=["sandbox-error", "docker-unavailable", "timeout", "oom", "step-timeout"],
+    ids=["sandbox-error", "docker-unavailable", "connection-lost", "timeout", "oom", "step-timeout"],
 )
 def test_sandbox_problems_exit_3(tmp_path, capsys, fake_sandbox, outcome, message):
     fake_sandbox.outcome = outcome
     code, _, stderr = run(capsys, SHOP, tmp_path / "o")
     assert code == 3 and message in stderr
+    assert (tmp_path / "o" / "database.tf").exists()  # kept for inspection
     has_result = isinstance(outcome, SandboxResult)
     assert (tmp_path / "o" / "result.json").exists() == has_result
 
@@ -245,3 +278,4 @@ def test_help_documents_exit_codes(capsys):
     out = capsys.readouterr().out
     for code in ("0 ", "1 ", "2 ", "3 ", "130"):
         assert f"\n  {code}" in out
+    assert "Output files are kept on every exit code" in out

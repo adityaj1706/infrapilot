@@ -39,6 +39,9 @@ exit codes:
   3    sandbox problem: SandboxError, Docker unavailable, timeout, out of
        memory, or the Checkov scan did not complete
   130  interrupted with Ctrl+C
+
+Output files are kept on every exit code except when the spec is invalid or
+unsupported, or --out is refused; on 1 and 3 they are kept for inspection.
 """
 
 
@@ -82,6 +85,11 @@ def load_spec(path: Path) -> InfraSpec:
             loc = ".".join(str(p) for p in err["loc"]) or "(spec)"
             lines.append(f"  {loc}: {err['msg']}")
         raise BadInput("\n".join(lines)) from exc
+
+
+def _os_error(exc: OSError, path: Path) -> str:
+    """Path and reason, without a traceback."""
+    return f"cannot write {exc.filename or path}: {exc.strerror or exc}"
 
 
 def check_out_dir(out: Path) -> None:
@@ -173,10 +181,13 @@ def generate(spec_path: Path, out: Path) -> int:
         files = render(spec)  # before touching the disk
     except NotImplementedError as exc:
         raise BadInput(f"unsupported component in {spec_path}: {exc}") from exc
-    check_out_dir(out)
-    out.mkdir(parents=True, exist_ok=True)
-    for name, content in files.items():
-        (out / name).write_text(content, encoding="utf-8")
+    try:
+        check_out_dir(out)
+        out.mkdir(parents=True, exist_ok=True)
+        for name, content in files.items():
+            (out / name).write_text(content, encoding="utf-8")
+    except OSError as exc:
+        raise BadInput(_os_error(exc, out)) from exc
     print(f"Rendered {len(files)} files: {', '.join(files)}")
 
     print(f"Running sandbox (timeout {SANDBOX_TIMEOUT_S}s)...")
@@ -188,7 +199,10 @@ def generate(spec_path: Path, out: Path) -> int:
     except (docker.errors.DockerException, requests.exceptions.RequestException) as exc:
         print(f"error: Docker unavailable or failed: {exc}", file=sys.stderr)
         return EXIT_SANDBOX
-    (out / "result.json").write_text(result.model_dump_json(by_alias=True, indent=2), encoding="utf-8")
+    try:
+        (out / "result.json").write_text(result.model_dump_json(by_alias=True, indent=2), encoding="utf-8")
+    except OSError as exc:
+        raise BadInput(_os_error(exc, out / "result.json")) from exc
 
     code = summarise(result)
     print(f"Output: {out.resolve()}")
