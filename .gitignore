@@ -10,3 +10,4 @@ dist/
 .terraform/
 *.tfstate*
 *:Zone.Identifier
+out/
