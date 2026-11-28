@@ -63,6 +63,9 @@ make install     install backend deps into a virtualenv
 make test        unit tests (no Docker, no network)
 make lint        ruff
 make db          start PostgreSQL
+make migrate     alembic upgrade head (DATABASE_URL)
+make seed        create the demo user (idempotent)
+make test-db     PostgreSQL tests (marker: db; needs make db)
 make sandbox     build the sandbox image
 make test-integration  build the image, run Docker tests (marker: docker)
 make lock-sandbox      re-lock checkov deps with hashes (sandbox/requirements.txt)

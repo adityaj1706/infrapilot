@@ -14,6 +14,15 @@ make install
 make test
 ```
 
+Database (PostgreSQL 16 via docker compose; copy `.env.example` to `.env`):
+
+```
+make db        # start PostgreSQL
+make migrate   # create the schema
+make seed      # create the demo user
+make test-db   # schema tests; use a separate infrapilot_test database
+```
+
 ## Quick demo
 
 Render an example spec and validate it in the offline sandbox (needs Docker;
