@@ -6,10 +6,14 @@ dependencies = [
   "pydantic>=2.6",
   "jinja2>=3.1",
   "docker>=7.0",
+  "sqlalchemy>=2.0",
+  "alembic>=1.13",
+  "psycopg[binary]>=3.1",
+  "pydantic-settings>=2.2",
 ]
 
 # Added as the tasks reach them (keep installs small until needed):
-#   week 2: fastapi, uvicorn[standard], sqlalchemy>=2, alembic, psycopg[binary], httpx
+#   week 2: fastapi, uvicorn[standard], httpx
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.5"]
@@ -17,9 +21,13 @@ dev = ["pytest>=8", "ruff>=0.5"]
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
-# Docker tests run only via `make test-integration` (which passes -m docker).
-addopts = "-m 'not docker'"
-markers = ["docker: needs a Docker daemon and the sandbox image (make sandbox)"]
+# Docker tests run only via `make test-integration` (which passes -m docker);
+# database tests only via `make test-db` (which passes -m db).
+addopts = "-m 'not docker and not db'"
+markers = [
+  "docker: needs a Docker daemon and the sandbox image (make sandbox)",
+  "db: needs PostgreSQL (make db); creates and drops the infrapilot_test database",
+]
 
 [tool.ruff]
 line-length = 110

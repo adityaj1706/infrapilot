@@ -1,4 +1,4 @@
-.PHONY: install test test-integration lint db sandbox lock-sandbox
+.PHONY: install test test-integration test-db lint db migrate seed sandbox lock-sandbox
 
 VENV := backend/.venv
 PY := $(VENV)/bin/python
@@ -14,11 +14,21 @@ test:
 test-integration: sandbox
 	cd backend && .venv/bin/python -m pytest -q -m docker tests/integration
 
+# Needs PostgreSQL (make db). Creates and drops <DATABASE_URL db>_test, or TEST_DATABASE_URL.
+test-db:
+	cd backend && .venv/bin/python -m pytest -q -m db tests/db
+
 lint:
 	cd backend && .venv/bin/python -m ruff check .
 
 db:
 	docker compose up -d db
+
+migrate:
+	cd backend && .venv/bin/python -m alembic upgrade head
+
+seed:
+	cd backend && .venv/bin/python -m app.models.seed
 
 sandbox:
 	docker build -t infrapilot-sandbox:dev sandbox

@@ -19,3 +19,32 @@ jobs:
       - run: make install
       - run: make lint
       - run: make test
+
+  db:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16
+        # Throwaway credentials for a CI-only container, same as docker-compose.yml.
+        env:
+          POSTGRES_USER: infrapilot
+          POSTGRES_PASSWORD: infrapilot
+          POSTGRES_DB: infrapilot
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U infrapilot"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql+psycopg://infrapilot:infrapilot@localhost:5432/infrapilot
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - run: make install
+      - run: make test-db
