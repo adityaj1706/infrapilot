@@ -1,0 +1,192 @@
+"""One function per working state: read the run, do one job, return an Outcome.
+
+A handler never commits. It does its slow work (render, sandbox) outside any
+transaction and returns the next status plus a `write` function. The worker
+runs `write`, the status change and the run_events row in ONE transaction, so
+a crash before that commit leaves no trace and the state can simply run again.
+Every write is also an upsert or an overwrite keyed on (run_id, attempt_no)
+and (run_id, attempt_no, path), so running it twice never duplicates rows.
+"""
+from __future__ import annotations
+
+import hashlib
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+import docker.errors
+import requests
+from sqlalchemy import Connection, Engine, delete, func, select, update
+from sqlalchemy.dialects.postgresql import insert
+
+from app.models.tables import Artifact, Run, RunAttempt
+from app.runs.states import RunStatus
+from app.sandbox import outcome as sandbox_outcome
+from app.sandbox.runner import SandboxError, SandboxResult
+from app.spec.models import InfraSpec
+from app.terraform.renderer import render
+
+S = RunStatus
+runs = Run.__table__
+attempts = RunAttempt.__table__
+artifacts = Artifact.__table__
+
+# Attempt 1 only: there is no repair loop yet.
+FIRST_ATTEMPT = 1
+MAX_ERROR_MESSAGE = 2000
+
+ParseFn = Callable[[str], InfraSpec]
+SandboxFn = Callable[[dict[str, str], int, str], SandboxResult]
+
+# STUB until the LLM parser task: every prompt becomes this one fixed spec.
+# One private bucket and no NAT gateway, so it validates quickly and offline.
+DEMO_SPEC: dict[str, Any] = {
+    "name": "demo",
+    "region": "us-east-1",
+    "environment": "dev",
+    "network": {"nat_gateway": "none"},
+    "buckets": [{"name": "assets"}],
+}
+
+
+def parse_stub(prompt: str) -> InfraSpec:
+    """STUB parser: ignores the prompt and returns DEMO_SPEC."""
+    return InfraSpec.model_validate(DEMO_SPEC)
+
+
+@dataclass(frozen=True)
+class RunView:
+    """The run columns a handler may read."""
+
+    id: uuid.UUID
+    status: RunStatus
+    prompt: str
+    spec: dict[str, Any] | None
+    attempt_count: int
+
+
+@dataclass(frozen=True)
+class StepContext:
+    parse: ParseFn
+    sandbox: SandboxFn
+    sandbox_timeout_s: int
+    clock: Callable[[], float] = time.monotonic  # for duration_ms only
+
+
+@dataclass
+class Outcome:
+    next_status: RunStatus
+    write: Callable[[Connection], None] | None = None
+    error: dict[str, str] | None = field(default=None)
+
+
+def error(state: RunStatus, cls: str, message: str) -> dict[str, str]:
+    return {"state": state.value, "class": cls, "message": message[:MAX_ERROR_MESSAGE]}
+
+
+def _set_run(conn: Connection, run_id: uuid.UUID, **values: Any) -> None:
+    # Core UPDATE: set updated_at ourselves rather than rely on the ORM's onupdate.
+    conn.execute(update(runs).where(runs.c.id == run_id).values(**values, updated_at=func.now()))
+
+
+def parsing(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
+    spec = ctx.parse(run.prompt)
+    data = spec.model_dump(mode="json")
+
+    def write(c: Connection) -> None:
+        _set_run(c, run.id, spec=data, explicit_paths=list(spec.explicit))
+
+    return Outcome(S.GENERATING, write)
+
+
+def generating(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
+    if run.spec is None:
+        raise RuntimeError("run has no spec in GENERATING")
+    spec = InfraSpec.model_validate(run.spec)
+    try:
+        files = render(spec)
+    except NotImplementedError as exc:
+        return Outcome(S.FAILED, error=error(S.GENERATING, "unsupported", str(exc)))
+
+    def write(c: Connection) -> None:
+        stmt = insert(attempts).values(
+            run_id=run.id, attempt_no=FIRST_ATTEMPT, spec=run.spec, spec_hash=spec.spec_hash()
+        )
+        # A re-render replaces the attempt's spec and clears any stale tool results.
+        c.execute(stmt.on_conflict_do_update(
+            index_elements=["run_id", "attempt_no"],
+            set_={"spec": stmt.excluded.spec, "spec_hash": stmt.excluded.spec_hash,
+                  "tool_results": None, "duration_ms": None},
+        ))
+        for path, content in files.items():
+            stmt = insert(artifacts).values(
+                run_id=run.id, attempt_no=FIRST_ATTEMPT, path=path, content=content,
+                sha256=hashlib.sha256(content.encode()).hexdigest(),
+            )
+            c.execute(stmt.on_conflict_do_update(
+                index_elements=["run_id", "attempt_no", "path"],
+                set_={"content": stmt.excluded.content, "sha256": stmt.excluded.sha256},
+            ))
+        # Files an earlier render produced but this one does not.
+        c.execute(delete(artifacts).where(
+            artifacts.c.run_id == run.id, artifacts.c.attempt_no == FIRST_ATTEMPT,
+            artifacts.c.path.not_in(list(files)),
+        ))
+        _set_run(c, run.id, attempt_count=FIRST_ATTEMPT)
+
+    return Outcome(S.VALIDATING, write)
+
+
+def validating(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
+    # Validate exactly what was stored, not a fresh render. Read in a short
+    # transaction that ends before the sandbox starts.
+    with engine.connect() as conn:
+        rows = conn.execute(select(artifacts.c.path, artifacts.c.content).where(
+            artifacts.c.run_id == run.id, artifacts.c.attempt_no == run.attempt_count,
+        )).all()
+    if not rows:
+        raise RuntimeError(f"no artifacts for attempt {run.attempt_count}")
+    files = {r.path: r.content for r in rows}
+
+    started = ctx.clock()
+    result: SandboxResult | None = None
+    err: dict[str, str] | None = None
+    try:
+        result = ctx.sandbox(files, ctx.sandbox_timeout_s, str(run.id))
+    except SandboxError as exc:
+        err = error(S.VALIDATING, "sandbox_error", str(exc))
+    except (docker.errors.DockerException, requests.exceptions.RequestException) as exc:
+        err = error(S.VALIDATING, "sandbox_unavailable", f"{type(exc).__name__}: {exc}")
+    duration_ms = int((ctx.clock() - started) * 1000)
+    if result is not None and (failure := sandbox_outcome.failure(result)):
+        err = error(S.VALIDATING, *failure)
+    tool_results = result.model_dump(mode="json", by_alias=True) if result else None
+    attempt_no = run.attempt_count
+
+    def write(c: Connection) -> None:
+        # Kept on failure too, so the failed attempt can be inspected.
+        c.execute(update(attempts).where(
+            attempts.c.run_id == run.id, attempts.c.attempt_no == attempt_no,
+        ).values(tool_results=tool_results, duration_ms=duration_ms))
+
+    return Outcome(S.FAILED if err else S.ESTIMATING, write, err)
+
+
+def estimating(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
+    # STUB until the Infracost task: cost is recorded as unavailable.
+    def write(c: Connection) -> None:
+        _set_run(c, run.id, cost=None, cost_source="unavailable")
+
+    return Outcome(S.READY, write)
+
+
+Handler = Callable[[StepContext, Engine, RunView], Outcome]
+
+HANDLERS: dict[RunStatus, Handler] = {
+    S.PARSING: parsing,
+    S.GENERATING: generating,
+    S.VALIDATING: validating,
+    S.ESTIMATING: estimating,
+}

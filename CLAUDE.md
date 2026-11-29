@@ -68,6 +68,7 @@ make seed        create the demo user (idempotent)
 make test-db     PostgreSQL tests (marker: db; needs make db)
 make sandbox     build the sandbox image
 make test-integration  build the image, run Docker tests (marker: docker)
+make test-acceptance   worker crash/recovery test (markers: docker and db; needs make db)
 make lock-sandbox      re-lock checkov deps with hashes (sandbox/requirements.txt)
 ```
 
@@ -84,3 +85,9 @@ Tested: `app/spec`, `app/runs/states.py`, `app/findings/models.py`,
 `app/sandbox` and `sandbox/` (unit tests, plus Docker integration tests via
 `make test-integration`, not run in CI).
 Sandbox known gap: writable root filesystem and no total disk quota (P1).
+Worker (`python -m app.runs.worker`, `python -m app.runs.enqueue --prompt`):
+PARSING is a STUB that always returns `DEMO_SPEC` (app/runs/steps.py) until the
+LLM task; ESTIMATING is a STUB that records cost as unavailable. No repair loop.
+Sandbox containers carry `infrapilot.sandbox=1` and `infrapilot.run_id` labels;
+nothing removes orphaned containers yet (future: remove only containers whose
+run is finished or stale in the database).

@@ -12,6 +12,7 @@ import json
 import logging
 import re
 import tarfile
+import uuid
 from time import monotonic
 from typing import Literal
 
@@ -28,6 +29,13 @@ SANDBOX_IMAGE = "infrapilot-sandbox:dev"
 SANDBOX_UID = 10001
 WORKDIR = "/work"
 RESULT_PATH = f"{WORKDIR}/result.json"
+
+# Blueprint sandbox timeout for the whole container run.
+SANDBOX_TIMEOUT_S = 120
+
+# Labels on every sandbox container, so a leftover one can be traced to its run.
+LABEL_SANDBOX = "infrapilot.sandbox"
+LABEL_RUN_ID = "infrapilot.run_id"
 
 # Measured with the 6.74.0 provider: `terraform validate` holds ~590 MiB RSS;
 # full runs pass reliably at 512 MiB and get OOM-killed at 448 MiB and below.
@@ -108,14 +116,22 @@ def parse_result(raw: bytes | None) -> SandboxResult:
         raise SandboxError(f"result.json malformed: {exc}") from exc
 
 
-def run_sandbox(files: dict[str, str], timeout_s: int) -> SandboxResult:
+def container_labels(run_id: str | None) -> dict[str, str]:
+    labels = {LABEL_SANDBOX: "1"}
+    if run_id is not None:
+        labels[LABEL_RUN_ID] = str(uuid.UUID(run_id))  # only a well-formed run id becomes a label
+    return labels
+
+
+def run_sandbox(files: dict[str, str], timeout_s: int, run_id: str | None = None) -> SandboxResult:
     """Run init/validate/checkov over `files` in a locked-down container."""
     if timeout_s <= 0:
         raise ValueError("timeout_s must be positive")
     archive = _build_archive(files)
+    labels = container_labels(run_id)
     client = docker.from_env()
     try:
-        container = client.containers.create(**CONTAINER_KWARGS)
+        container = client.containers.create(**CONTAINER_KWARGS, labels=labels)
         try:
             if not container.put_archive(WORKDIR, archive):
                 raise SandboxError("copying files into the container failed")
