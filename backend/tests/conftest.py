@@ -1,15 +1,22 @@
-"""Fixtures for tests against a real PostgreSQL (marker: db).
+"""Opt-in fixtures for tests against a real PostgreSQL (markers: db, and docker+db).
 
-Isolation: the session builds a fresh database, <dev db>_test (or
-TEST_DATABASE_URL), and migrates it to head once. Each test then runs in one
-connection-level transaction that is rolled back afterwards; the Session
-works in a SAVEPOINT inside it, so a rejected insert does not end the
-outer transaction. The dev database itself is never touched.
+Nothing here is autouse: a test that does not ask for these fixtures never
+connects to a database, so `make test` needs no PostgreSQL.
+
+Isolation: each pytest session creates its own database with a unique name,
+<base>_<random>_test, migrates it to head once, and drops exactly that
+database at the end. <base> is the TEST_DATABASE_URL database, else the
+DATABASE_URL one; neither of those databases is touched. Tests using
+`session` run in one connection-level transaction that is rolled back; the
+Session works in a SAVEPOINT inside it, so a rejected insert does not end
+the outer transaction. Tests that need committed rows (several connections,
+subprocesses) use `committed_engine`, which empties the tables afterwards.
 """
 from __future__ import annotations
 
 import os
 import re
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -21,19 +28,17 @@ from sqlalchemy.orm import Session
 
 from app.core.settings import get_settings
 
-BACKEND = Path(__file__).parents[2]
+BACKEND = Path(__file__).parents[1]
 
 
 def _test_url() -> URL:
     explicit = os.environ.get("TEST_DATABASE_URL")
-    if explicit:
-        url = make_url(explicit)
-    else:
-        dev = make_url(get_settings().database_url.get_secret_value())
-        url = dev.set(database=f"{dev.database}_test")
+    base = make_url(explicit or get_settings().database_url.get_secret_value())
+    stem = re.sub(r"_test$", "", base.database or "infrapilot")[:40]
+    url = base.set(database=f"{stem}_{uuid.uuid4().hex[:8]}_test")
     # This fixture drops the database, so refuse anything that is not clearly a test one.
-    if not re.fullmatch(r"[a-z0-9_]+_test", url.database or ""):
-        raise RuntimeError(f"refusing to use {url.database!r}: test database names must end in _test")
+    if not re.fullmatch(r"[a-z0-9_]+_[0-9a-f]{8}_test", url.database or ""):
+        raise RuntimeError(f"refusing to use {url.database!r}: not a generated test database name")
     return url
 
 
@@ -45,17 +50,26 @@ def alembic_config(url: URL) -> Config:
     return cfg
 
 
-@pytest.fixture(scope="session")
-def db_url() -> URL:
-    url = _test_url()
+def _admin(url: URL, sql: str) -> None:
     admin = create_engine(url.set(database="postgres"), isolation_level="AUTOCOMMIT")
-    with admin.connect() as conn:
-        # Name validated above against [a-z0-9_]+, so quoting it is enough.
-        conn.execute(text(f'DROP DATABASE IF EXISTS "{url.database}" WITH (FORCE)'))
-        conn.execute(text(f'CREATE DATABASE "{url.database}"'))
-    admin.dispose()
-    command.upgrade(alembic_config(url), "head")
-    return url
+    try:
+        with admin.connect() as conn:
+            conn.execute(text(sql))
+    finally:
+        admin.dispose()
+
+
+@pytest.fixture(scope="session")
+def db_url() -> Iterator[URL]:
+    """URL of this session's own test database. Subprocess tests pass it on."""
+    url = _test_url()
+    # Name validated above against [a-z0-9_]+, so quoting it is enough.
+    _admin(url, f'CREATE DATABASE "{url.database}"')
+    try:
+        command.upgrade(alembic_config(url), "head")
+        yield url
+    finally:
+        _admin(url, f'DROP DATABASE IF EXISTS "{url.database}" WITH (FORCE)')
 
 
 @pytest.fixture
@@ -80,3 +94,14 @@ def session(engine: Engine) -> Iterator[Session]:
         finally:
             s.close()
             outer.rollback()
+
+
+TABLES_IN_DELETE_ORDER = ("run_events", "artifacts", "run_attempts", "runs", "projects", "users")
+
+
+@pytest.fixture
+def committed_engine(engine: Engine) -> Iterator[Engine]:
+    """The test database engine for tests that commit; tables are emptied afterwards."""
+    yield engine
+    with engine.begin() as conn:
+        conn.execute(text(f"TRUNCATE {', '.join(TABLES_IN_DELETE_ORDER)} RESTART IDENTITY CASCADE"))

@@ -6,7 +6,6 @@ sandbox runner, and prints what happened. It never deletes anything.
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from pathlib import Path
 
@@ -14,12 +13,10 @@ import docker.errors
 import requests
 from pydantic import ValidationError
 
-from app.sandbox.runner import SandboxError, SandboxResult, run_sandbox
+from app.sandbox.outcome import REQUIRED_STEPS, checkov_counts
+from app.sandbox.runner import SANDBOX_TIMEOUT_S, SandboxError, SandboxResult, run_sandbox
 from app.spec.models import InfraSpec
 from app.terraform.renderer import render
-
-# Blueprint sandbox timeout for the whole container run.
-SANDBOX_TIMEOUT_S = 120
 
 EXIT_OK = 0
 EXIT_VALIDATION_FAILED = 1
@@ -27,7 +24,6 @@ EXIT_BAD_INPUT = 2
 EXIT_SANDBOX = 3
 EXIT_INTERRUPTED = 130
 
-REQUIRED_STEPS = ("fmt", "init", "validate")
 LISTED_ENTRIES = 5
 
 EXIT_CODES_HELP = """\
@@ -105,30 +101,6 @@ def check_out_dir(out: Path) -> None:
             f"--out {out} is a non-empty directory (contains {shown}{more}); "
             "choose a new or empty directory"
         )
-
-
-def checkov_counts(stdout: str) -> tuple[int, int] | None:
-    """(passed, failed) from Checkov's JSON report, or None if unreadable or partial.
-
-    A scan with resources nests the counts under "summary"; an empty scan
-    puts them at the top level. Parsing errors mean some files were skipped.
-    """
-    try:
-        report = json.loads(stdout)
-    except ValueError:
-        return None
-    if not isinstance(report, dict):
-        return None
-    summary = report.get("summary", report)
-    if not isinstance(summary, dict):
-        return None
-    counts = [summary.get(k) for k in ("passed", "failed", "parsing_errors")]
-    if not all(isinstance(c, int) and not isinstance(c, bool) and c >= 0 for c in counts):
-        return None
-    passed, failed, parsing_errors = counts
-    if parsing_errors:
-        return None
-    return passed, failed
 
 
 def summarise(result: SandboxResult) -> int:

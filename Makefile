@@ -1,4 +1,4 @@
-.PHONY: install test test-integration test-db lint db migrate seed sandbox lock-sandbox
+.PHONY: install test test-integration test-acceptance test-db lint db migrate seed sandbox lock-sandbox
 
 VENV := backend/.venv
 PY := $(VENV)/bin/python
@@ -14,7 +14,11 @@ test:
 test-integration: sandbox
 	cd backend && .venv/bin/python -m pytest -q -m docker tests/integration
 
-# Needs PostgreSQL (make db). Creates and drops <DATABASE_URL db>_test, or TEST_DATABASE_URL.
+# Worker crash/recovery acceptance test: needs Docker and PostgreSQL (make db).
+test-acceptance: sandbox
+	cd backend && .venv/bin/python -m pytest -q -s -m "docker and db" tests/acceptance
+
+# Needs PostgreSQL (make db). Each session creates and drops its own <db>_<random>_test database.
 test-db:
 	cd backend && .venv/bin/python -m pytest -q -m db tests/db
 

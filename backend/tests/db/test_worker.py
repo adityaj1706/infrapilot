@@ -1,0 +1,418 @@
+"""Worker against a real PostgreSQL with a fake sandbox (make test-db).
+
+These tests commit, so they use `committed_engine`, which empties the
+tables afterwards.
+"""
+from __future__ import annotations
+
+import threading
+import time
+import uuid
+
+import docker.errors
+import pytest
+from sqlalchemy import create_engine, func, select, text, update
+from sqlalchemy.exc import OperationalError
+
+from app.models.tables import Artifact, Project, Run, RunAttempt, RunEvent, User
+from app.runs.states import RunStatus as S
+from app.runs.steps import DEMO_SPEC, StepContext, generating, parse_stub, validating
+from app.runs.worker import Claimed, Worker
+from app.sandbox.runner import SandboxError, SandboxResult, StepResult
+from app.spec.models import InfraSpec
+from app.terraform.renderer import render
+
+pytestmark = pytest.mark.db
+
+runs, events = Run.__table__, RunEvent.__table__
+attempts, artifacts = RunAttempt.__table__, Artifact.__table__
+DEMO_FILES = set(render(InfraSpec.model_validate(DEMO_SPEC)))
+CHECKOV_OK = '{"summary": {"passed": 3, "failed": 1, "parsing_errors": 0}}'
+HAPPY_EVENTS = [("QUEUED", "PARSING"), ("PARSING", "GENERATING"), ("GENERATING", "VALIDATING"),
+                ("VALIDATING", "ESTIMATING"), ("ESTIMATING", "READY")]
+
+
+def _step(name, code=0, stdout="", timed_out=False):
+    return StepResult(name=name, exit_code=code, timed_out=timed_out, duration_ms=5, stdout=stdout, stderr="")
+
+
+def passing() -> SandboxResult:
+    return SandboxResult(schema_version=1, steps=[
+        _step("fmt"), _step("init"), _step("validate"), _step("checkov", 1, CHECKOV_OK)])
+
+
+class FakeSandbox:
+    """Returns `outcome` (or raises it). `during` runs inside the call, while it 'blocks'."""
+
+    def __init__(self, outcome=None, during=None):
+        self.outcome = outcome if outcome is not None else passing()
+        self.during = during
+        self.calls: list[tuple[dict, int, str]] = []
+
+    def __call__(self, files, timeout_s, run_id):
+        self.calls.append((files, timeout_s, run_id))
+        if self.during:
+            self.during()
+        if isinstance(self.outcome, BaseException):
+            raise self.outcome
+        return self.outcome
+
+
+def new_run(engine, **values) -> uuid.UUID:
+    """A committed run in its own project (one active run per project)."""
+    with engine.begin() as conn:
+        user_id = conn.execute(User.__table__.insert().values(name="u").returning(User.id)).scalar_one()
+        project_id = conn.execute(
+            Project.__table__.insert().values(user_id=user_id, name="p").returning(Project.id)
+        ).scalar_one()
+        return conn.execute(
+            runs.insert().values(project_id=project_id, prompt="a bucket", **values).returning(runs.c.id)
+        ).scalar_one()
+
+
+def get_run(engine, run_id):
+    with engine.connect() as conn:
+        return conn.execute(select(runs).where(runs.c.id == run_id)).one()
+
+
+def status_events(engine, run_id):
+    with engine.connect() as conn:
+        rows = conn.execute(select(events.c.type, events.c.payload)
+                            .where(events.c.run_id == run_id).order_by(events.c.id)).all()
+    return [(r.payload["from"], r.payload["to"]) if r.type == "status" else (r.type,) for r in rows]
+
+
+def count(engine, table, run_id):
+    with engine.connect() as conn:
+        return conn.scalar(select(func.count()).select_from(table).where(table.c.run_id == run_id))
+
+
+def make_worker(engine, **kw) -> Worker:
+    kw.setdefault("sandbox", FakeSandbox())
+    return Worker(engine, worker_id=kw.pop("worker_id", f"test-{uuid.uuid4().hex[:6]}"), **kw)
+
+
+def set_run(engine, run_id, **values):
+    with engine.begin() as conn:
+        conn.execute(update(runs).where(runs.c.id == run_id).values(**values))
+
+
+# --- happy path ----------------------------------------------------------------
+
+def test_run_reaches_ready_with_one_attempt_and_its_files(committed_engine):
+    eng = committed_engine
+    run_id = new_run(eng)
+    sandbox = FakeSandbox()
+    w = make_worker(eng, sandbox=sandbox)
+
+    assert w.run_once() is True
+    run = get_run(eng, run_id)
+    assert run.status == "READY"
+    assert run.spec == parse_stub("").model_dump(mode="json")
+    assert run.attempt_count == 1 and run.cost is None and run.cost_source == "unavailable"
+    assert run.locked_by is None and run.heartbeat_at is None and run.error is None
+    assert status_events(eng, run_id) == HAPPY_EVENTS
+    with eng.connect() as conn:
+        att = conn.execute(select(attempts).where(attempts.c.run_id == run_id)).one()
+        paths = conn.scalars(select(artifacts.c.path).where(artifacts.c.run_id == run_id)).all()
+    assert att.attempt_no == 1 and att.tool_results["steps"][0]["name"] == "fmt"
+    assert att.duration_ms is not None and att.spec_hash == InfraSpec.model_validate(run.spec).spec_hash()
+    assert sorted(paths) == sorted(DEMO_FILES)
+    # The sandbox got the stored files and the run id for its container labels.
+    files, timeout_s, label_run_id = sandbox.calls[0]
+    assert set(files) == DEMO_FILES and label_run_id == str(run_id) and timeout_s == 120
+    assert w.run_once() is False  # READY is not claimable
+
+
+# --- failure paths -----------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "outcome,cls,has_results",
+    [
+        (SandboxResult(schema_version=1, steps=[_step("fmt", 3), _step("init"), _step("validate"),
+                                                 _step("checkov", 0, CHECKOV_OK)]), "internal", True),
+        (SandboxResult(schema_version=1, steps=[], timed_out=True), "sandbox_timeout", True),
+        (passing().model_copy(update={"oom_killed": True}), "sandbox_oom", True),
+        (SandboxResult(schema_version=1, steps=[_step("fmt"), _step("init"), _step("validate"),
+                                                 _step("checkov", 2)]), "sandbox_error", True),
+        (SandboxError("result.json missing"), "sandbox_error", False),
+        (docker.errors.DockerException("daemon down"), "sandbox_unavailable", False),
+    ],
+    ids=["fmt-fails", "timeout", "oom", "checkov-incomplete", "sandbox-error", "docker-down"],
+)
+def test_validating_failures_end_failed_with_class(committed_engine, outcome, cls, has_results):
+    eng = committed_engine
+    run_id = new_run(eng)
+    make_worker(eng, sandbox=FakeSandbox(outcome)).run_once()
+    run = get_run(eng, run_id)
+    assert run.status == "FAILED" and run.locked_by is None
+    assert run.error["state"] == "VALIDATING" and run.error["class"] == cls and run.error["message"]
+    with eng.connect() as conn:
+        last = conn.execute(select(events.c.payload).where(events.c.run_id == run_id)
+                            .order_by(events.c.id.desc()).limit(1)).scalar_one()
+        tool_results = conn.scalar(select(attempts.c.tool_results).where(attempts.c.run_id == run_id))
+    assert last == {"from": "VALIDATING", "to": "FAILED", "error": run.error}
+    assert (tool_results is not None) == has_results  # kept for inspection when there is a result
+
+
+def test_unsupported_spec_fails_in_generating(committed_engine):
+    eng = committed_engine
+    run_id = new_run(eng)
+    spec = InfraSpec.model_validate({**DEMO_SPEC, "network": {"nat_gateway": "single"},
+                                     "services": [{"name": "api"}]})
+    sandbox = FakeSandbox()
+    make_worker(eng, parse=lambda prompt: spec, sandbox=sandbox).run_once()
+    run = get_run(eng, run_id)
+    assert run.status == "FAILED" and run.error["state"] == "GENERATING"
+    assert run.error["class"] == "unsupported"
+    assert count(eng, artifacts, run_id) == 0 and sandbox.calls == []
+
+
+def test_injected_parse_spec_is_used(committed_engine):
+    eng = committed_engine
+    run_id = new_run(eng)
+    other = InfraSpec.model_validate({"name": "other", "network": {"nat_gateway": "none"}})
+    make_worker(eng, parse=lambda prompt: other).run_once()
+    assert get_run(eng, run_id).spec["name"] == "other"
+    assert "storage.tf" not in {p for (p,) in _paths(eng, run_id)}
+
+
+def _paths(eng, run_id):
+    with eng.connect() as conn:
+        return conn.execute(select(artifacts.c.path).where(artifacts.c.run_id == run_id)).all()
+
+
+def test_unexpected_exception_is_a_worker_error(committed_engine):
+    eng = committed_engine
+    run_id = new_run(eng)
+
+    def broken(prompt):
+        raise KeyError("bug")
+
+    make_worker(eng, parse=broken).run_once()
+    run = get_run(eng, run_id)
+    assert run.status == "FAILED"
+    assert run.error == {"state": "PARSING", "class": "worker_error", "message": "KeyError: 'bug'"}
+
+
+def test_estimating_rejects_non_system_failure(committed_engine):
+    eng = committed_engine
+    run_id = new_run(eng)
+    w = make_worker(eng)
+    with eng.begin() as conn, pytest.raises(ValueError):
+        w._set_status(conn, run_id, S.ESTIMATING, S.FAILED, {"class": "cost_unavailable"})
+
+
+# --- cancellation ---------------------------------------------------------------------
+
+def test_cancel_before_start(committed_engine):
+    eng = committed_engine
+    run_id = new_run(eng, cancel_requested=True)
+    sandbox = FakeSandbox()
+    make_worker(eng, sandbox=sandbox).run_once()
+    assert get_run(eng, run_id).status == "CANCELED"
+    assert status_events(eng, run_id) == [("QUEUED", "PARSING"), ("PARSING", "CANCELED")]
+    assert sandbox.calls == []
+
+
+def test_cancel_while_sandbox_blocks_ends_canceled_not_ready(committed_engine):
+    eng = committed_engine
+    run_id = new_run(eng)
+    started, release = threading.Event(), threading.Event()
+
+    def block():
+        started.set()
+        assert release.wait(10)
+
+    w = make_worker(eng, sandbox=FakeSandbox(during=block))
+    t = threading.Thread(target=w.run_once)
+    t.start()
+    assert started.wait(10)
+    set_run(eng, run_id, cancel_requested=True)  # what the API's cancel will do
+    release.set()
+    t.join(10)
+
+    run = get_run(eng, run_id)
+    assert run.status == "CANCELED" and run.locked_by is None
+    assert status_events(eng, run_id)[-1] == ("VALIDATING", "CANCELED")
+    with eng.connect() as conn:  # the step's results were discarded with the cancel
+        assert conn.scalar(select(attempts.c.tool_results).where(attempts.c.run_id == run_id)) is None
+
+
+# --- repeating a step -------------------------------------------------------------------
+
+def _in_state(eng, w, status, **values):
+    run_id = new_run(eng, status=status.value, locked_by=w.id, heartbeat_at=func.now(), **values)
+    return run_id, w._load(run_id)
+
+
+def test_repeated_generating_and_validating_writes_create_no_duplicates(committed_engine):
+    eng = committed_engine
+    w = make_worker(eng)
+    run_id, run = _in_state(eng, w, S.GENERATING, spec=DEMO_SPEC)
+    ctx = StepContext(parse=parse_stub, sandbox=FakeSandbox(), sandbox_timeout_s=10)
+    for _ in range(2):
+        out = generating(ctx, eng, run)
+        with eng.begin() as conn:
+            out.write(conn)
+    run = w._load(run_id)
+    for _ in range(2):
+        out = validating(ctx, eng, run)
+        with eng.begin() as conn:
+            out.write(conn)
+    assert count(eng, attempts, run_id) == 1
+    assert count(eng, artifacts, run_id) == len(DEMO_FILES)
+
+
+def test_rerun_of_generating_replaces_leftover_files(committed_engine):
+    """A state restarted after a crash ends with exactly the rendered files."""
+    eng = committed_engine
+    w = make_worker(eng)
+    run_id, _ = _in_state(eng, w, S.GENERATING, spec=DEMO_SPEC)
+    with eng.begin() as conn:
+        conn.execute(artifacts.insert().values(run_id=run_id, attempt_no=1, path="old.tf", content="x",
+                                               sha256="x"))
+        conn.execute(artifacts.insert().values(run_id=run_id, attempt_no=1, path="storage.tf",
+                                               content="stale", sha256="x"))
+    w.process(Claimed(run_id, S.GENERATING))
+    assert get_run(eng, run_id).status == "READY"
+    with eng.connect() as conn:
+        rows = dict(conn.execute(select(artifacts.c.path, artifacts.c.content)
+                                 .where(artifacts.c.run_id == run_id)).all())
+    assert set(rows) == DEMO_FILES and rows["storage.tf"] != "stale"
+    assert count(eng, attempts, run_id) == 1
+
+
+# --- lease check ----------------------------------------------------------------------------
+
+def test_worker_that_lost_its_lease_writes_nothing(committed_engine):
+    eng = committed_engine
+    run_id = new_run(eng)
+
+    def stolen_mid_step(prompt):
+        set_run(eng, run_id, locked_by="other-worker")  # recovery by another worker
+        return parse_stub(prompt)
+
+    make_worker(eng, parse=stolen_mid_step).run_once()
+    run = get_run(eng, run_id)
+    assert run.status == "PARSING" and run.spec is None and run.locked_by == "other-worker"
+    assert status_events(eng, run_id) == [("QUEUED", "PARSING")]
+
+
+# --- heartbeat ----------------------------------------------------------------------------------
+
+def test_heartbeat_advances_while_the_sandbox_blocks(committed_engine):
+    eng = committed_engine
+    run_id = new_run(eng)
+    seen = []
+
+    def block():
+        seen.append(get_run(eng, run_id).heartbeat_at)
+        time.sleep(0.5)
+        seen.append(get_run(eng, run_id).heartbeat_at)
+
+    make_worker(eng, sandbox=FakeSandbox(during=block), heartbeat_s=0.1, stale_after_s=1).run_once()
+    assert seen[1] > seen[0]
+
+
+def test_database_error_stops_heartbeat_and_run_is_recovered(committed_engine):
+    eng = committed_engine
+    run_id = new_run(eng)
+
+    def db_down(prompt):
+        raise OperationalError("SELECT 1", {}, Exception("connection lost"))
+
+    a = make_worker(eng, parse=db_down, heartbeat_s=0.1, stale_after_s=0.5)
+    a.run_once()
+    assert not a.last_heartbeat.alive
+    run = get_run(eng, run_id)
+    assert run.status == "PARSING" and run.locked_by == a.id and run.error is None
+    time.sleep(0.6)
+    assert get_run(eng, run_id).heartbeat_at == run.heartbeat_at  # nobody is beating any more
+
+    b = make_worker(eng, heartbeat_s=0.1, stale_after_s=0.5)
+    assert b.claim() == Claimed(run_id, S.PARSING)
+    b.process(Claimed(run_id, S.PARSING))
+    assert get_run(eng, run_id).status == "READY"
+    assert status_events(eng, run_id) == [HAPPY_EVENTS[0], ("recovered",), *HAPPY_EVENTS[1:]]
+
+
+# --- claiming ----------------------------------------------------------------------------------------
+
+def test_claim_skips_a_row_another_transaction_holds(committed_engine, db_url):
+    eng = committed_engine
+    first, second = new_run(eng), new_run(eng)
+    # Without SKIP LOCKED the claim would wait; lock_timeout turns that wait into a failure.
+    impatient = create_engine(db_url, connect_args={"options": "-c lock_timeout=2000"})
+    try:
+        with eng.connect() as holder, holder.begin():
+            holder.execute(select(runs.c.id).where(runs.c.id == first).with_for_update())
+            claimed = make_worker(impatient).claim()
+            assert claimed is not None and claimed.run_id == second
+            assert make_worker(impatient).claim() is None  # first is locked, second is held
+    finally:
+        impatient.dispose()
+
+
+def test_concurrent_claims_never_return_the_same_run(committed_engine):
+    eng = committed_engine
+    run_ids = {new_run(eng) for _ in range(12)}
+    barrier = threading.Barrier(4)
+    claimed: list[uuid.UUID] = []
+    lock = threading.Lock()
+
+    def claimer():
+        w = make_worker(eng)
+        barrier.wait()
+        while (c := w.claim()) is not None:
+            with lock:
+                claimed.append(c.run_id)
+
+    threads = [threading.Thread(target=claimer) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    assert sorted(claimed) == sorted(run_ids)  # every run once, none twice
+
+
+def test_stale_run_is_reclaimed_and_fresh_one_is_not(committed_engine):
+    eng = committed_engine
+    stale = new_run(eng, status="VALIDATING", locked_by="dead", spec=DEMO_SPEC,
+                    heartbeat_at=func.now() - text("interval '10 minutes'"))
+    fresh = new_run(eng, status="VALIDATING", locked_by="alive", spec=DEMO_SPEC, heartbeat_at=func.now())
+    before = get_run(eng, stale).updated_at
+    w = make_worker(eng, stale_after_s=180)
+
+    assert w.claim() == Claimed(stale, S.VALIDATING)
+    assert w.claim() is None
+    run = get_run(eng, stale)
+    assert run.locked_by == w.id and run.updated_at > before
+    assert get_run(eng, fresh).locked_by == "alive"
+    with eng.connect() as conn:
+        ev = conn.execute(select(events.c.type, events.c.payload).where(events.c.run_id == stale)).one()
+    assert ev.type == "recovered"
+    assert ev.payload == {"status": "VALIDATING", "previous_worker": "dead", "worker": w.id, "recovery": 1}
+
+
+@pytest.mark.parametrize("state", [S.GENERATING, S.ESTIMATING])
+@pytest.mark.parametrize("max_recoveries", [3, 1])
+def test_recovery_cap_fails_the_run(committed_engine, state, max_recoveries):
+    eng = committed_engine
+    run_id = new_run(eng, status=state.value, locked_by="dead", spec=DEMO_SPEC,
+                     heartbeat_at=func.now() - text("interval '10 minutes'"))
+    with eng.begin() as conn:
+        for _ in range(max_recoveries - 1):
+            conn.execute(events.insert().values(run_id=run_id, type="recovered", payload={}))
+    w = make_worker(eng, max_recoveries=max_recoveries)
+
+    # One recovery still allowed...
+    assert w.claim() == Claimed(run_id, state)
+    set_run(eng, run_id, heartbeat_at=func.now() - text("interval '10 minutes'"))
+    # ...the next stale claim is over the cap.
+    assert w.claim() == Claimed(run_id, S.FAILED)
+    run = get_run(eng, run_id)
+    assert run.status == "FAILED" and run.locked_by is None
+    assert run.error["class"] == "too_many_recoveries" and run.error["state"] == state.value
+    assert status_events(eng, run_id)[-1] == (state.value, "FAILED")
+    assert w.claim() is None
