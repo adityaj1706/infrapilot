@@ -31,13 +31,23 @@ def test_repair_loop_is_legal():
         (S.QUEUED, S.READY),  # cannot skip the pipeline
         (S.GENERATING, S.PUBLISHING),  # cannot publish unreviewed
         (S.VALIDATING, S.PUBLISHED),
-        (S.ESTIMATING, S.FAILED),  # cost failure never fails a run
         (S.PUBLISHING, S.CANCELED),  # no cancel mid-publish
     ],
 )
 def test_illegal_moves_raise(src, dst):
     with pytest.raises(IllegalTransition):
         assert_transition(src, dst)
+
+
+def test_every_state_a_worker_holds_can_fail():
+    # The worker's generic error path and recovery cap need FAILED from every
+    # state it can hold. QUEUED is never held: the claim moves it to PARSING.
+    for s in (S.PARSING, S.GENERATING, S.VALIDATING, S.REPAIRING, S.ESTIMATING):
+        assert can_transition(s, S.FAILED), s
+
+
+def test_estimating_cannot_skip_to_publishing_or_back():
+    assert TRANSITIONS[S.ESTIMATING] == frozenset({S.READY, S.FAILED, S.CANCELED})
 
 
 def test_terminal_states_have_no_exits():
