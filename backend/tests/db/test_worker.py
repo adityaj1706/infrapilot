@@ -337,6 +337,43 @@ def test_database_error_stops_heartbeat_and_run_is_recovered(committed_engine):
     assert status_events(eng, run_id) == [HAPPY_EVENTS[0], ("recovered",), *HAPPY_EVENTS[1:]]
 
 
+def test_database_error_in_commit_writes_nothing_and_run_is_recovered(committed_engine, monkeypatch):
+    """The step's work is done and its rows are written; then the status update fails."""
+    eng = committed_engine
+    run_id = new_run(eng)
+    failures = []
+    real_set_status = Worker._set_status
+
+    def set_status_then_db_error(self, conn, rid, src, dst, err=None):
+        # By now GENERATING's attempt and artifact upserts ran in this same transaction.
+        if src == S.GENERATING and not failures:
+            failures.append(1)
+            raise OperationalError("UPDATE runs", {}, Exception("server closed the connection"))
+        return real_set_status(self, conn, rid, src, dst, err)
+
+    monkeypatch.setattr(Worker, "_set_status", set_status_then_db_error)
+
+    a = make_worker(eng, heartbeat_s=0.1, stale_after_s=0.5)
+    a.run_once()
+    assert failures == [1]
+    assert not a.last_heartbeat.alive
+    run = get_run(eng, run_id)
+    assert run.status == "GENERATING" and run.locked_by == a.id and run.error is None
+    assert run.attempt_count == 0
+    assert count(eng, attempts, run_id) == 0 and count(eng, artifacts, run_id) == 0  # rolled back
+    assert status_events(eng, run_id) == HAPPY_EVENTS[:2]
+    time.sleep(0.6)
+    assert get_run(eng, run_id).heartbeat_at == run.heartbeat_at  # went stale
+
+    b = make_worker(eng, heartbeat_s=0.1, stale_after_s=0.5)
+    claimed = b.claim()
+    assert claimed == Claimed(run_id, S.GENERATING)
+    b.process(claimed)
+    assert get_run(eng, run_id).status == "READY"
+    assert count(eng, attempts, run_id) == 1 and count(eng, artifacts, run_id) == len(DEMO_FILES)
+    assert status_events(eng, run_id) == [*HAPPY_EVENTS[:2], ("recovered",), *HAPPY_EVENTS[2:]]
+
+
 # --- claiming ----------------------------------------------------------------------------------------
 
 def test_claim_skips_a_row_another_transaction_holds(committed_engine, db_url):
