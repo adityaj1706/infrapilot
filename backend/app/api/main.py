@@ -30,6 +30,8 @@ def create_app(engine: Engine | None = None, *, sse_poll_s: float = DEFAULT_POLL
         owned = engine is None
         if owned:
             from app.core.db import make_engine
+            from app.core.logging import configure_logging
+            configure_logging()  # JSON lines on stderr, as the worker does
             app.state.engine = make_engine()
         try:
             yield
@@ -43,6 +45,8 @@ def create_app(engine: Engine | None = None, *, sse_poll_s: float = DEFAULT_POLL
     app.state.sse_poll_s = sse_poll_s
     app.state.sse_keepalive_s = sse_keepalive_s
 
+    # Added first, so it runs inside CORS: a 500 still carries CORS headers.
+    app.add_middleware(errors.CatchUnhandled)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[VITE_DEV_ORIGIN],

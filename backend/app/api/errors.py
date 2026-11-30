@@ -1,6 +1,11 @@
-"""One error shape for every failure: {"error": {"code", "message", "details"}}."""
+"""One error shape for every failure: {"error": {"code", "message", "details"}}.
+
+Unexpected exceptions become a generic 500 in that shape; the traceback, SQL
+and parameters go only to the server log, never into the response.
+"""
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -8,8 +13,11 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.schemas import ErrorBody, ErrorDetail
+
+log = logging.getLogger("app.api")
 
 
 class ApiError(Exception):
@@ -46,3 +54,36 @@ def install(app: FastAPI) -> None:
     async def _http(_: Request, exc: StarletteHTTPException) -> JSONResponse:
         code = _HTTP_CODES.get(exc.status_code, "http_error")
         return _respond(exc.status_code, code, str(exc.detail), headers=exc.headers)
+
+
+class CatchUnhandled:
+    """ASGI middleware: any exception no handler took becomes a generic 500.
+
+    Not an `exception_handler(Exception)`: FastAPI runs those in its outermost
+    ServerErrorMiddleware, outside CORS, so the browser would block the 500
+    and the frontend would only see a network error. This sits inside CORS.
+    """
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        started = False
+
+        async def _send(message: Message) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, _send)
+        except Exception:
+            # Method and path only: the query string and body could hold anything.
+            log.exception("unhandled error: %s %s", scope["method"], scope["path"])
+            if started:
+                raise  # mid-stream (SSE): headers are sent, so the only option is to drop it
+            await _respond(500, "internal_error", "internal server error")(scope, receive, send)

@@ -65,7 +65,8 @@ def _insert_run(engine: Engine, project_id: int, prompt: str, key: str | None) -
 
 def _explain_conflict(conn: Connection, project_id: int, prompt: str, key: str | None,
                       constraint: str | None) -> RunAccepted | None:
-    """After a unique violation: the replayed run, an ApiError, or None to retry."""
+    """After a violation of one of the two run indexes: the replayed run, an ApiError,
+    or None to retry."""
     # The key is checked first: a retried submit usually hits BOTH constraints,
     # because the run it created is still active.
     if key is not None:
@@ -88,9 +89,7 @@ def _explain_conflict(conn: Connection, project_id: int, prompt: str, key: str |
             raise ApiError(409, "run_active", "this project already has an active run",
                            active_run_id=str(active_id))
         return None  # it finished meanwhile: try again
-    if constraint == IDEMPOTENCY_INDEX:
-        return None  # the keyed run was deleted meanwhile: try again
-    raise ApiError(500, "internal_error", "unexpected constraint violation")
+    return None  # the keyed run was deleted meanwhile: try again
 
 
 @router.post("/projects/{project_id}/runs", status_code=status.HTTP_202_ACCEPTED,
@@ -104,6 +103,8 @@ def submit_run(project_id: int, body: RunCreate, engine: EngineDep, user_id: Use
             return _insert_run(engine, project_id, body.prompt, idempotency_key)
         except IntegrityError as exc:
             constraint = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
+            if constraint not in (ONE_ACTIVE_INDEX, IDEMPOTENCY_INDEX):
+                raise  # not a conflict we can explain: a generic 500, logged in full
         with engine.connect() as conn:
             result = _explain_conflict(conn, project_id, body.prompt, idempotency_key, constraint)
         if result is not None:

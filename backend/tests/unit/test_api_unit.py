@@ -1,11 +1,14 @@
-"""API pieces that need no database: CORS preflight and SSE event framing."""
+"""API pieces that need no database: CORS preflight, SSE framing, unexpected errors."""
 from __future__ import annotations
 
 import json
+import logging
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
+import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import OperationalError
 
 from app.api.events import format_event
 from app.api.main import create_app
@@ -51,3 +54,63 @@ def test_event_with_newlines_is_one_sse_event():
     data = json.loads(data_line.removeprefix("data: "))
     assert data == {"id": 7, "type": "tool_output", "payload": row.payload,
                     "created_at": "2026-01-01T00:00:00+00:00"}
+
+
+# --- unexpected errors -------------------------------------------------------------
+
+SQL = "SELECT users.id FROM users WHERE users.name = %(name)s"
+LEAK_MARKER = "leak-marker-not-for-clients"
+
+
+class BrokenEngine:
+    """Stands in for the engine: every connect() fails the way the given exception says."""
+
+    def __init__(self, exc: Exception):
+        self.exc = exc
+
+    def connect(self):
+        raise self.exc
+
+
+def db_error() -> Exception:
+    return OperationalError(SQL, {"name": LEAK_MARKER}, Exception("server closed the connection"))
+
+
+@pytest.mark.parametrize("exc", [db_error(), RuntimeError(f"bug with {LEAK_MARKER}")],
+                         ids=["database", "plain"])
+def test_unexpected_error_is_a_generic_500_and_logged(exc, caplog):
+    c = TestClient(create_app(BrokenEngine(exc)), raise_server_exceptions=False)
+    with caplog.at_level(logging.ERROR, logger="app.api"):
+        r = c.get("/api/projects", headers={"Origin": "http://localhost:5173"})
+
+    assert r.status_code == 500
+    assert r.json() == {"error": {"code": "internal_error", "message": "internal server error",
+                                  "details": {}}}
+    for leak in ("Traceback", "SELECT", LEAK_MARKER, type(exc).__name__):
+        assert leak not in r.text
+    # Inside CORS, so the browser can read the 500 instead of reporting a network error.
+    assert r.headers["access-control-allow-origin"] == "http://localhost:5173"
+
+    (record,) = [rec for rec in caplog.records if rec.name == "app.api"]
+    assert record.getMessage() == "unhandled error: GET /api/projects"
+    assert record.exc_info is not None and record.exc_info[1] is exc  # full detail, server side only
+
+
+def test_error_after_the_stream_started_is_reraised_not_a_second_response():
+    """Mid-SSE there is no way to send a 500: headers are out. The error must propagate."""
+    from fastapi import FastAPI
+    from fastapi.responses import StreamingResponse
+
+    from app.api.errors import CatchUnhandled
+
+    async def body():
+        yield "id: 1\ndata: {}\n\n"
+        raise RuntimeError("database went away mid-stream")
+
+    app = FastAPI()
+    app.add_middleware(CatchUnhandled)
+    app.get("/s")(lambda: StreamingResponse(body(), media_type="text/event-stream"))
+    with pytest.raises(RuntimeError, match="mid-stream"):
+        with TestClient(app).stream("GET", "/s") as r:
+            assert r.status_code == 200
+            r.read()
