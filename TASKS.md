@@ -66,9 +66,7 @@ Accept: kill the worker mid-run, restart, run finishes exactly once.
 
 ### Task 8: API and SSE
 Submit, status, files, events. Idempotency key. 409 on an active run.
-Approve must also return 409 when another run in the project is active:
-READY is not in ACTIVE, so a new run can start while one waits for approval,
-and READY -> PUBLISHING then violates `uq_runs_one_active_per_project`.
+Approve is deferred to the publish task (no worker handles PUBLISHING yet).
 
 ### Task 9: LLM parser
 `LLMClient` interface, one real provider, one fake. One re-ask on invalid
@@ -83,6 +81,12 @@ Accept: the example prompt in the browser reaches READY. Week-2 demo.
 ## Weeks 3 to 5
 Write these tasks at the end of week 2 from blueprint section 13, in the
 same format: scope, files, acceptance check.
+
+Carry-over from Task 8, for the publish (approve) task: `POST /runs/{id}/approve`
+must return 409 when another run in the project is active. READY is not in
+ACTIVE, so a new run can start while one waits for approval, and
+READY -> PUBLISHING then violates `uq_runs_one_active_per_project`: catch that
+violation and answer 409 with the active run's id, as submit does.
 
 Carry-over from Task 4, for the generated-README task: the generated
 `README.md` must explain the database final snapshot (always taken, named

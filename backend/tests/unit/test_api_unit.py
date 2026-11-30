@@ -1,0 +1,116 @@
+"""API pieces that need no database: CORS preflight, SSE framing, unexpected errors."""
+from __future__ import annotations
+
+import json
+import logging
+from datetime import UTC, datetime
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy.exc import OperationalError
+
+from app.api.events import format_event
+from app.api.main import create_app
+
+PREFLIGHT = {
+    "Origin": "http://localhost:5173",
+    "Access-Control-Request-Method": "POST",
+    "Access-Control-Request-Headers": "content-type,idempotency-key",
+}
+
+
+def client() -> TestClient:
+    # Not entered as a context manager: no lifespan, so no engine and no database.
+    return TestClient(create_app())
+
+
+def test_preflight_from_vite_origin_allows_idempotency_key():
+    r = client().options("/api/projects/1/runs", headers=PREFLIGHT)
+    assert r.status_code == 200
+    assert r.headers["access-control-allow-origin"] == "http://localhost:5173"
+    allowed = {h.strip().lower() for h in r.headers["access-control-allow-headers"].split(",")}
+    assert {"idempotency-key", "content-type"} <= allowed
+
+
+def test_preflight_from_another_origin_is_refused():
+    r = client().options("/api/projects/1/runs", headers={**PREFLIGHT, "Origin": "http://evil.example"})
+    assert r.status_code == 400
+    assert "access-control-allow-origin" not in r.headers
+
+
+def test_preflight_with_an_unlisted_header_is_refused():
+    headers = {**PREFLIGHT, "Access-Control-Request-Headers": "x-secret"}
+    assert client().options("/api/projects/1/runs", headers=headers).status_code == 400
+
+
+def test_event_with_newlines_is_one_sse_event():
+    row = SimpleNamespace(id=7, type="tool_output", payload={"out": "a\nb\r\n\n" + "y" * 50_000},
+                          created_at=datetime(2026, 1, 1, tzinfo=UTC))
+    text = format_event(row)
+    assert text.endswith("\n\n") and text.count("\n") == 3  # id line, data line, blank line
+    id_line, data_line = text.rstrip("\n").split("\n")
+    assert id_line == "id: 7" and data_line.startswith("data: ")
+    data = json.loads(data_line.removeprefix("data: "))
+    assert data == {"id": 7, "type": "tool_output", "payload": row.payload,
+                    "created_at": "2026-01-01T00:00:00+00:00"}
+
+
+# --- unexpected errors -------------------------------------------------------------
+
+SQL = "SELECT users.id FROM users WHERE users.name = %(name)s"
+LEAK_MARKER = "leak-marker-not-for-clients"
+
+
+class BrokenEngine:
+    """Stands in for the engine: every connect() fails the way the given exception says."""
+
+    def __init__(self, exc: Exception):
+        self.exc = exc
+
+    def connect(self):
+        raise self.exc
+
+
+def db_error() -> Exception:
+    return OperationalError(SQL, {"name": LEAK_MARKER}, Exception("server closed the connection"))
+
+
+@pytest.mark.parametrize("exc", [db_error(), RuntimeError(f"bug with {LEAK_MARKER}")],
+                         ids=["database", "plain"])
+def test_unexpected_error_is_a_generic_500_and_logged(exc, caplog):
+    c = TestClient(create_app(BrokenEngine(exc)), raise_server_exceptions=False)
+    with caplog.at_level(logging.ERROR, logger="app.api"):
+        r = c.get("/api/projects", headers={"Origin": "http://localhost:5173"})
+
+    assert r.status_code == 500
+    assert r.json() == {"error": {"code": "internal_error", "message": "internal server error",
+                                  "details": {}}}
+    for leak in ("Traceback", "SELECT", LEAK_MARKER, type(exc).__name__):
+        assert leak not in r.text
+    # Inside CORS, so the browser can read the 500 instead of reporting a network error.
+    assert r.headers["access-control-allow-origin"] == "http://localhost:5173"
+
+    (record,) = [rec for rec in caplog.records if rec.name == "app.api"]
+    assert record.getMessage() == "unhandled error: GET /api/projects"
+    assert record.exc_info is not None and record.exc_info[1] is exc  # full detail, server side only
+
+
+def test_error_after_the_stream_started_is_reraised_not_a_second_response():
+    """Mid-SSE there is no way to send a 500: headers are out. The error must propagate."""
+    from fastapi import FastAPI
+    from fastapi.responses import StreamingResponse
+
+    from app.api.errors import CatchUnhandled
+
+    async def body():
+        yield "id: 1\ndata: {}\n\n"
+        raise RuntimeError("database went away mid-stream")
+
+    app = FastAPI()
+    app.add_middleware(CatchUnhandled)
+    app.get("/s")(lambda: StreamingResponse(body(), media_type="text/event-stream"))
+    with pytest.raises(RuntimeError, match="mid-stream"):
+        with TestClient(app).stream("GET", "/s") as r:
+            assert r.status_code == 200
+            r.read()

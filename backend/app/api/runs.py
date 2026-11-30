@@ -1,0 +1,199 @@
+"""Runs: submit, read status and files, cancel.
+
+Concurrency rests on database constraints, never on check-then-insert:
+`uq_runs_one_active_per_project` allows one active run per project, and
+`uq_runs_project_id_idempotency_key` makes a repeated submit find the first
+run. A losing concurrent insert waits on the unique index until the winner
+commits, then fails, and we read the winner's row.
+"""
+from __future__ import annotations
+
+import uuid
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Header, Query, status
+from sqlalchemy import Connection, Engine, func, insert, select, update
+from sqlalchemy.exc import IntegrityError
+
+from app.api.deps import (
+    EngineDep,
+    UserIdDep,
+    assert_run_visible,
+    owned_project,
+    owned_run_query,
+    runs,
+)
+from app.api.errors import ApiError, not_found
+from app.api.schemas import (
+    AttemptSummary,
+    CancelResult,
+    FileOut,
+    RunAccepted,
+    RunCreate,
+    RunFiles,
+    RunOut,
+)
+from app.models.tables import Artifact, RunAttempt, RunEvent
+from app.runs.enqueue import ONE_ACTIVE_INDEX
+from app.runs.states import ACTIVE, TERMINAL, RunStatus, assert_transition
+
+S = RunStatus
+attempts, artifacts, events = RunAttempt.__table__, Artifact.__table__, RunEvent.__table__
+
+IDEMPOTENCY_INDEX = "uq_runs_project_id_idempotency_key"
+# Retries when the conflicting active run finishes before we can name it.
+SUBMIT_TRIES = 3
+
+router = APIRouter(tags=["runs"])
+
+IdempotencyKey = Annotated[
+    str | None, Header(alias="Idempotency-Key", min_length=1, max_length=255)
+]
+
+
+# --- submit ---------------------------------------------------------------
+
+
+def _insert_run(engine: Engine, project_id: int, prompt: str, key: str | None) -> RunAccepted:
+    with engine.begin() as conn:
+        row = conn.execute(
+            insert(runs).values(project_id=project_id, prompt=prompt, idempotency_key=key)
+            .returning(runs.c.id, runs.c.status)
+        ).one()
+    return RunAccepted(run_id=row.id, status=row.status)
+
+
+def _explain_conflict(conn: Connection, project_id: int, prompt: str, key: str | None,
+                      constraint: str | None) -> RunAccepted | None:
+    """After a violation of one of the two run indexes: the replayed run, an ApiError,
+    or None to retry."""
+    # The key is checked first: a retried submit usually hits BOTH constraints,
+    # because the run it created is still active.
+    if key is not None:
+        existing = conn.execute(
+            select(runs.c.id, runs.c.status, runs.c.prompt)
+            .where(runs.c.project_id == project_id, runs.c.idempotency_key == key)
+        ).first()
+        if existing is not None:
+            if existing.prompt != prompt:
+                raise ApiError(409, "idempotency_key_reused",
+                               "this Idempotency-Key was already used with a different prompt",
+                               run_id=str(existing.id))
+            return RunAccepted(run_id=existing.id, status=existing.status)
+    if constraint == ONE_ACTIVE_INDEX:
+        active_id = conn.scalar(
+            select(runs.c.id).where(runs.c.project_id == project_id,
+                                    runs.c.status.in_([s.value for s in ACTIVE]))
+        )
+        if active_id is not None:
+            raise ApiError(409, "run_active", "this project already has an active run",
+                           active_run_id=str(active_id))
+        return None  # it finished meanwhile: try again
+    return None  # the keyed run was deleted meanwhile: try again
+
+
+@router.post("/projects/{project_id}/runs", status_code=status.HTTP_202_ACCEPTED,
+             response_model=RunAccepted)
+def submit_run(project_id: int, body: RunCreate, engine: EngineDep, user_id: UserIdDep,
+               idempotency_key: IdempotencyKey = None) -> RunAccepted:
+    with engine.connect() as conn:
+        owned_project(conn, project_id, user_id)
+    for _ in range(SUBMIT_TRIES):
+        try:
+            return _insert_run(engine, project_id, body.prompt, idempotency_key)
+        except IntegrityError as exc:
+            constraint = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
+            if constraint not in (ONE_ACTIVE_INDEX, IDEMPOTENCY_INDEX):
+                raise  # not a conflict we can explain: a generic 500, logged in full
+        with engine.connect() as conn:
+            result = _explain_conflict(conn, project_id, body.prompt, idempotency_key, constraint)
+        if result is not None:
+            return result
+    raise ApiError(503, "busy", "the project's runs changed repeatedly; try again")
+
+
+# --- read -----------------------------------------------------------------
+
+
+@router.get("/runs/{run_id}", response_model=RunOut)
+def get_run(run_id: uuid.UUID, engine: EngineDep, user_id: UserIdDep) -> RunOut:
+    with engine.connect() as conn:
+        r = conn.execute(owned_run_query(run_id, user_id)).first()
+        if r is None:
+            raise not_found("run")
+        rows = conn.execute(
+            select(attempts.c.attempt_no, attempts.c.spec_hash, attempts.c.duration_ms,
+                   attempts.c.created_at,
+                   func.jsonb_array_length(attempts.c.findings).label("findings_count"))
+            .where(attempts.c.run_id == run_id).order_by(attempts.c.attempt_no)
+        ).all()
+    return RunOut(
+        id=r.id, project_id=r.project_id, status=r.status, prompt=r.prompt, spec=r.spec,
+        explicit_paths=r.explicit_paths, attempt_count=r.attempt_count,
+        attempts=[AttemptSummary(**a._mapping) for a in rows],
+        cost=r.cost, cost_source=r.cost_source, error=r.error,
+        cancel_requested=r.cancel_requested, created_at=r.created_at, updated_at=r.updated_at,
+    )
+
+
+@router.get("/runs/{run_id}/files", response_model=RunFiles)
+def get_files(run_id: uuid.UUID, engine: EngineDep, user_id: UserIdDep,
+              attempt: Annotated[int | None, Query(ge=1)] = None) -> RunFiles:
+    with engine.connect() as conn:
+        assert_run_visible(conn, run_id, user_id)
+        if attempt is None:
+            attempt = conn.scalar(select(func.max(artifacts.c.attempt_no))
+                                  .where(artifacts.c.run_id == run_id))
+            if attempt is None:
+                return RunFiles(attempt=None, files=[])
+        rows = conn.execute(
+            select(artifacts.c.path, artifacts.c.content, artifacts.c.sha256)
+            .where(artifacts.c.run_id == run_id, artifacts.c.attempt_no == attempt)
+            .order_by(artifacts.c.path)
+        ).all()
+    if not rows:
+        raise ApiError(404, "not_found", f"attempt {attempt} has no files")
+    return RunFiles(attempt=attempt, files=[FileOut(**f._mapping) for f in rows])
+
+
+# --- cancel ---------------------------------------------------------------
+
+
+def _event(conn: Connection, run_id: uuid.UUID, type_: str, payload: dict[str, Any]) -> None:
+    conn.execute(insert(events).values(run_id=run_id, type=type_, payload=payload))
+
+
+@router.post("/runs/{run_id}/cancel", status_code=status.HTTP_202_ACCEPTED,
+             response_model=CancelResult)
+def cancel_run(run_id: uuid.UUID, engine: EngineDep, user_id: UserIdDep) -> CancelResult:
+    with engine.begin() as conn:
+        # FOR UPDATE: a worker's claim (FOR UPDATE SKIP LOCKED) skips this row
+        # until we commit, and we wait for a claim already in progress.
+        row = conn.execute(
+            owned_run_query(run_id, user_id, runs.c.status, runs.c.locked_by, runs.c.cancel_requested)
+            .with_for_update(of=runs)
+        ).first()
+        if row is None:
+            raise not_found("run")
+        current = S(row.status)
+
+        if current == S.READY or (current == S.QUEUED and row.locked_by is None):
+            assert_transition(current, S.CANCELED)
+            conn.execute(update(runs).where(runs.c.id == run_id).values(
+                status=S.CANCELED.value, locked_by=None, heartbeat_at=None, updated_at=func.now()))
+            _event(conn, run_id, "status", {"from": current.value, "to": S.CANCELED.value})
+            return CancelResult(status=S.CANCELED.value, cancel_requested=row.cancel_requested)
+
+        if current == S.PUBLISHING or current in TERMINAL:
+            reason = ("its pull request is being created" if current == S.PUBLISHING
+                      else "it has already finished")
+            raise ApiError(409, "not_cancelable", f"run is {current.value}; cannot cancel: {reason}",
+                           status=current.value)
+
+        # A worker holds the run: ask it to stop; it moves the run to CANCELED.
+        assert_transition(current, S.CANCELED)  # the move the worker will make
+        if not row.cancel_requested:
+            conn.execute(update(runs).where(runs.c.id == run_id)
+                         .values(cancel_requested=True, updated_at=func.now()))
+            _event(conn, run_id, "cancel_requested", {"status": current.value})
+        return CancelResult(status=current.value, cancel_requested=True)
