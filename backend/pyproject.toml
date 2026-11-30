@@ -6,17 +6,17 @@ dependencies = [
   "pydantic>=2.6",
   "jinja2>=3.1",
   "docker>=7.0",
-  "sqlalchemy>=2.0",
+  "sqlalchemy>=2.1",  # postgresql.distinct_on
   "alembic>=1.16",
   "psycopg[binary]>=3.1.4",
   "pydantic-settings>=2.2",
+  "fastapi>=0.165",
+  # Plain uvicorn (h11): the [standard] extras (uvloop, httptools, watchfiles) are not needed locally.
+  "uvicorn>=0.55",
 ]
 
-# Added as the tasks reach them (keep installs small until needed):
-#   week 2: fastapi, uvicorn[standard], httpx
-
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.5"]
+dev = ["pytest>=8", "ruff>=0.5", "httpx2>=2.17"]  # TestClient; starlette 1.10 deprecates plain httpx
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

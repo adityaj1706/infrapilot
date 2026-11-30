@@ -1,0 +1,58 @@
+"""The HTTP API.
+
+    make api      # uvicorn --factory app.api.main:create_app on 127.0.0.1:8000
+
+Only reads and writes the database (invariant 7): submitting a run inserts a
+QUEUED row and the worker does the rest. Every request acts as the seeded
+demo user until login exists.
+"""
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import APIRouter, FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import Engine
+
+from app.api import errors, events, projects, runs
+from app.api.events import DEFAULT_KEEPALIVE_S, DEFAULT_POLL_S
+
+VITE_DEV_ORIGIN = "http://localhost:5173"
+
+
+def create_app(engine: Engine | None = None, *, sse_poll_s: float = DEFAULT_POLL_S,
+               sse_keepalive_s: float = DEFAULT_KEEPALIVE_S) -> FastAPI:
+    """Build the app. Tests pass their own engine; otherwise one is made from DATABASE_URL."""
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        owned = engine is None
+        if owned:
+            from app.core.db import make_engine
+            app.state.engine = make_engine()
+        try:
+            yield
+        finally:
+            if owned:
+                app.state.engine.dispose()
+
+    app = FastAPI(title="InfraPilot", lifespan=lifespan)
+    if engine is not None:
+        app.state.engine = engine
+    app.state.sse_poll_s = sse_poll_s
+    app.state.sse_keepalive_s = sse_keepalive_s
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[VITE_DEV_ORIGIN],
+        allow_methods=["GET", "POST"],
+        allow_headers=["Content-Type", "Idempotency-Key", "Last-Event-ID"],
+    )
+    errors.install(app)
+
+    api = APIRouter(prefix="/api")
+    for module in (projects, runs, events):
+        api.include_router(module.router)
+    app.include_router(api)
+    return app

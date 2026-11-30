@@ -1,4 +1,4 @@
-.PHONY: install test test-integration test-acceptance test-db lint db migrate seed sandbox lock-sandbox
+.PHONY: install api test test-integration test-acceptance test-db lint db migrate seed sandbox lock-sandbox
 
 VENV := backend/.venv
 PY := $(VENV)/bin/python
@@ -7,6 +7,12 @@ install:
 	python3 -m venv $(VENV)
 	$(PY) -m pip install -q --upgrade pip
 	$(PY) -m pip install -e "backend[dev]"
+
+# HTTP API on localhost only. Needs make db, make migrate and make seed.
+API_HOST ?= 127.0.0.1
+API_PORT ?= 8000
+api:
+	cd backend && .venv/bin/python -m uvicorn --factory app.api.main:create_app --host $(API_HOST) --port $(API_PORT)
 
 test:
 	cd backend && .venv/bin/python -m pytest -q
