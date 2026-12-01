@@ -62,6 +62,55 @@ unsupported, or `--out` is refused; on 1 and 3 they are kept for inspection.
 | 3 | sandbox problem: SandboxError, Docker unavailable, timeout, out of memory, or the Checkov scan did not complete |
 | 130 | interrupted with Ctrl+C |
 
+## From a prompt (LLM parser)
+
+The worker's PARSING step turns the prompt into an `InfraSpec` with Gemini
+(`gemini-3.6-flash` by default, set with `LLM_MODEL`). Put a free key from
+Google AI Studio in `.env` as `LLM_API_KEY`. With `LLM_PROVIDER=gemini` and no
+key, the worker refuses to start. `LLM_PROVIDER=fake` needs no key and parses
+every prompt to a fixed demo spec. A whole parse gets one time budget (`LLM_DEADLINE_S`,
+default 60 s), and `LLM_FALLBACK_MODEL` (optional) is tried once if the main
+model keeps failing.
+
+```
+make db migrate seed
+cd backend && .venv/bin/python -m app.runs.worker &
+.venv/bin/python -m app.runs.enqueue --prompt "a private bucket called release-artifacts and a Postgres database"
+```
+
+- Supported today: S3 buckets and one PostgreSQL database (plus the network).
+  The parser also understands API/service requests, but **the service template
+  does not exist yet**, so such runs fail in GENERATING with "API/service
+  components are not supported yet; buckets and PostgreSQL databases are".
+- Anything else (other clouds, caches, queues, Kubernetes, ...) is listed as
+  unsupported. If nothing in the prompt is supported, the run ends REJECTED
+  with the reasons.
+- `make eval` scores the parser on 12 prompts with the real API (results in
+  `backend/evals/README.md`). `make test-llm` runs one live test. Neither
+  runs in CI, and `make test` needs no key.
+
+**Privacy:** on the free Gemini tier, Google may use requests to improve its
+products. Prompts are sent to Google as written, so never put secrets,
+credentials or confidential details in a prompt. As a safety net, the API and `enqueue` refuse a prompt
+that contains an obvious secret (an AWS access key ID, a private key block, a
+GitHub token, or `password=`/`secret:` followed by a value), with 422
+`possible_secret`. The worker checks again before calling the LLM, and ends
+such a run REJECTED (`possible_secret`). The check is deliberately narrow: it
+is not a scanner.
+
+**Known limitation: the model can replace a value you stated with a secure
+default.** If you ask for encryption off, versioning off or 0 days of backups,
+the LLM may silently write the default instead. Measured on the eval's 6
+stated insecure values per run:
+- `gemini-3.5-flash-lite` replaced 3 of 6 in each of 3 runs (50%).
+- `gemini-3.6-flash`, now the default, replaced 0 of 6 in its one run.
+
+One run doesn't prove the rate is zero, so check the parsed spec before
+approving. Planned mitigation: the run page's Spec tab tags every field
+"You asked" or "Assumed", so a replaced value shows up as Assumed. "Re-run
+with changes" then starts a corrected child run (blueprint sections 11 and 8).
+Details are in `backend/evals/README.md`.
+
 ## What this does not do
 
 It never runs `terraform plan` or `apply` and holds no AWS credentials.

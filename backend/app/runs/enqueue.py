@@ -3,8 +3,8 @@
     python -m app.runs.enqueue --prompt "a private bucket for assets"
 
 Creates the demo user and the "demo" project if they do not exist. The
-worker's PARSING step is still a stub, so the prompt is stored but every run
-renders the same fixed demo spec. A one-off developer command: two copies
+worker's PARSING step sends the prompt to the configured LLM (LLM_PROVIDER).
+A one-off developer command: two copies
 racing each other to create the project is not handled.
 """
 from __future__ import annotations
@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 
 from app.models.seed import seed_demo_user
 from app.models.tables import Project, Run
+from app.spec.secrets import find_secret, secret_message
 
 DEMO_PROJECT_NAME = "demo"
 ONE_ACTIVE_INDEX = "uq_runs_one_active_per_project"
@@ -44,6 +45,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not args.prompt.strip():
         parser.error("--prompt must not be empty")
+    if (kind := find_secret(args.prompt)) is not None:
+        print(f"error: {secret_message(kind)}", file=sys.stderr)
+        return 2
 
     from app.core.db import make_engine
 

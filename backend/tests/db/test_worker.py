@@ -5,6 +5,7 @@ tables afterwards.
 """
 from __future__ import annotations
 
+import json
 import threading
 import time
 import uuid
@@ -14,12 +15,14 @@ import pytest
 from sqlalchemy import create_engine, func, select, text, update
 from sqlalchemy.exc import OperationalError
 
+from app.integrations.llm import FakeLLMClient, LLMTransientError
 from app.models.tables import Artifact, Project, Run, RunAttempt, RunEvent, User
 from app.runs.states import RunStatus as S
 from app.runs.steps import DEMO_SPEC, StepContext, generating, parse_stub, validating
 from app.runs.worker import Claimed, Worker
 from app.sandbox.runner import SandboxError, SandboxResult, StepResult
 from app.spec.models import InfraSpec
+from app.spec.parser import parse_prompt
 from app.terraform.renderer import render
 
 pytestmark = pytest.mark.db
@@ -28,7 +31,8 @@ runs, events = Run.__table__, RunEvent.__table__
 attempts, artifacts = RunAttempt.__table__, Artifact.__table__
 DEMO_FILES = set(render(InfraSpec.model_validate(DEMO_SPEC)))
 CHECKOV_OK = '{"summary": {"passed": 3, "failed": 1, "parsing_errors": 0}}'
-HAPPY_EVENTS = [("QUEUED", "PARSING"), ("PARSING", "GENERATING"), ("GENERATING", "VALIDATING"),
+HAPPY_EVENTS = [("QUEUED", "PARSING"), ("parsed",), ("PARSING", "GENERATING"),
+                ("GENERATING", "VALIDATING"),
                 ("VALIDATING", "ESTIMATING"), ("ESTIMATING", "READY")]
 
 
@@ -58,7 +62,7 @@ class FakeSandbox:
         return self.outcome
 
 
-def new_run(engine, **values) -> uuid.UUID:
+def new_run(engine, prompt="a bucket", **values) -> uuid.UUID:
     """A committed run in its own project (one active run per project)."""
     with engine.begin() as conn:
         user_id = conn.execute(User.__table__.insert().values(name="u").returning(User.id)).scalar_one()
@@ -66,7 +70,7 @@ def new_run(engine, **values) -> uuid.UUID:
             Project.__table__.insert().values(user_id=user_id, name="p").returning(Project.id)
         ).scalar_one()
         return conn.execute(
-            runs.insert().values(project_id=project_id, prompt="a bucket", **values).returning(runs.c.id)
+            runs.insert().values(project_id=project_id, prompt=prompt, **values).returning(runs.c.id)
         ).scalar_one()
 
 
@@ -89,6 +93,7 @@ def count(engine, table, run_id):
 
 def make_worker(engine, **kw) -> Worker:
     kw.setdefault("sandbox", FakeSandbox())
+    kw.setdefault("parse", parse_stub)
     return Worker(engine, worker_id=kw.pop("worker_id", f"test-{uuid.uuid4().hex[:6]}"), **kw)
 
 
@@ -155,6 +160,91 @@ def test_validating_failures_end_failed_with_class(committed_engine, outcome, cl
     assert (tool_results is not None) == has_results  # kept for inspection when there is a result
 
 
+# --- PARSING with the real parser and a scripted LLM -------------------------------
+
+def llm_parse(*script):
+    client = FakeLLMClient(script)
+    return client, lambda prompt: parse_prompt(prompt, client, sleep=lambda s: None)
+
+
+def parsed_payload(eng, run_id):
+    with eng.connect() as conn:
+        return conn.scalar(select(events.c.payload).where(events.c.run_id == run_id,
+                                                          events.c.type == "parsed"))
+
+
+def test_prompt_is_parsed_by_the_llm_and_reaches_ready(committed_engine):
+    eng = committed_engine
+    run_id = new_run(eng)
+    spec = {"name": "shop", "region": "eu-west-1", "network": {"nat_gateway": "none"},
+            "buckets": [{"name": "invoices", "versioning": False}],
+            "explicit": ["/region", "/buckets/0/versioning"],
+            "assumptions": ["Project name not stated; used shop"],
+            "unsupported": [{"request": "CDN", "reason": "not a supported component"}]}
+    client, parse = llm_parse(json.dumps({**spec, "name": "Bad Name"}), json.dumps(spec))
+    make_worker(eng, parse=parse).run_once()
+
+    run = get_run(eng, run_id)
+    assert run.status == "READY" and run.error is None
+    assert run.spec == InfraSpec.model_validate(spec).model_dump(mode="json")
+    assert run.explicit_paths == ["/region", "/buckets/0/versioning"]
+    assert run.spec["unsupported"] == spec["unsupported"]  # partial ask: kept on the spec
+    assert client.calls[0]["user"] == "<user_request>a bucket</user_request>"
+    assert len(client.calls) == 2  # one re-ask
+    assert status_events(eng, run_id) == HAPPY_EVENTS
+    assert parsed_payload(eng, run_id) == {"services": 0, "databases": 0, "buckets": 1,
+                                           "assumptions": 1, "unsupported": 1}
+
+
+def test_unsupported_prompt_is_rejected_with_reasons(committed_engine):
+    eng = committed_engine
+    run_id = new_run(eng)
+    spec = {"name": "gke", "network": {"nat_gateway": "none"},
+            "unsupported": [{"request": "GKE cluster", "reason": "Only AWS is supported"}]}
+    sandbox = FakeSandbox()
+    make_worker(eng, parse=llm_parse(json.dumps(spec))[1], sandbox=sandbox).run_once()
+
+    run = get_run(eng, run_id)
+    assert run.status == "REJECTED" and run.locked_by is None
+    assert run.error["state"] == "PARSING" and run.error["class"] == "unsupported"
+    assert "GKE cluster: Only AWS is supported" in run.error["message"]
+    assert run.spec["unsupported"] == spec["unsupported"]
+    assert status_events(eng, run_id) == [("QUEUED", "PARSING"), ("parsed",), ("PARSING", "REJECTED")]
+    assert parsed_payload(eng, run_id)["unsupported"] == 1
+    assert count(eng, artifacts, run_id) == 0 and sandbox.calls == []
+
+
+def test_prompt_with_a_secret_is_rejected_before_the_llm(committed_engine):
+    eng = committed_engine
+    token = "ghp_" + "Z9" * 18  # built at runtime: no token-shaped literal in git
+    run_id = new_run(eng, prompt=f"a bucket; push with {token}")  # stored directly, bypassing the API
+    client, parse = llm_parse()  # empty script: any LLM call would fail the test
+    make_worker(eng, parse=parse).run_once()
+
+    run = get_run(eng, run_id)
+    assert run.status == "REJECTED" and run.locked_by is None and run.spec is None
+    assert run.error["state"] == "PARSING" and run.error["class"] == "possible_secret"
+    assert "GitHub token" in run.error["message"] and token not in run.error["message"]
+    assert client.calls == []
+    assert status_events(eng, run_id) == [("QUEUED", "PARSING"), ("PARSING", "REJECTED")]
+    with eng.connect() as conn:
+        payloads = conn.scalars(select(events.c.payload).where(events.c.run_id == run_id)).all()
+    assert token not in json.dumps(payloads)
+
+
+@pytest.mark.parametrize("script, cls", [
+    ([LLMTransientError(503)] * 3, "llm_unavailable"),
+    (['{"name": "Bad"}', '{"name": "Bad"}'], "llm_invalid_output"),
+])
+def test_llm_failures_end_failed_with_class(committed_engine, script, cls):
+    eng = committed_engine
+    run_id = new_run(eng)
+    make_worker(eng, parse=llm_parse(*script)[1]).run_once()
+    run = get_run(eng, run_id)
+    assert run.status == "FAILED" and run.error["class"] == cls and run.spec is None
+    assert status_events(eng, run_id) == [("QUEUED", "PARSING"), ("PARSING", "FAILED")]
+
+
 def test_unsupported_spec_fails_in_generating(committed_engine):
     eng = committed_engine
     run_id = new_run(eng)
@@ -165,6 +255,7 @@ def test_unsupported_spec_fails_in_generating(committed_engine):
     run = get_run(eng, run_id)
     assert run.status == "FAILED" and run.error["state"] == "GENERATING"
     assert run.error["class"] == "unsupported"
+    assert run.error["message"].startswith("API/service components are not supported yet")
     assert count(eng, artifacts, run_id) == 0 and sandbox.calls == []
 
 
@@ -361,7 +452,7 @@ def test_database_error_in_commit_writes_nothing_and_run_is_recovered(committed_
     assert run.status == "GENERATING" and run.locked_by == a.id and run.error is None
     assert run.attempt_count == 0
     assert count(eng, attempts, run_id) == 0 and count(eng, artifacts, run_id) == 0  # rolled back
-    assert status_events(eng, run_id) == HAPPY_EVENTS[:2]
+    assert status_events(eng, run_id) == HAPPY_EVENTS[:3]  # up to PARSING -> GENERATING
     time.sleep(0.6)
     assert get_run(eng, run_id).heartbeat_at == run.heartbeat_at  # went stale
 
@@ -371,7 +462,7 @@ def test_database_error_in_commit_writes_nothing_and_run_is_recovered(committed_
     b.process(claimed)
     assert get_run(eng, run_id).status == "READY"
     assert count(eng, attempts, run_id) == 1 and count(eng, artifacts, run_id) == len(DEMO_FILES)
-    assert status_events(eng, run_id) == [*HAPPY_EVENTS[:2], ("recovered",), *HAPPY_EVENTS[2:]]
+    assert status_events(eng, run_id) == [*HAPPY_EVENTS[:3], ("recovered",), *HAPPY_EVENTS[3:]]
 
 
 # --- claiming ----------------------------------------------------------------------------------------

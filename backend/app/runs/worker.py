@@ -13,10 +13,14 @@ this worker still holds it and the status is what it expects. A worker that
 was paused, lost its run to recovery and woke up writes nothing.
 
 One run at a time per worker process. No repair loop yet.
+
+PARSING calls the LLM chosen by LLM_PROVIDER (see app.integrations.llm). With
+LLM_PROVIDER=gemini and no LLM_API_KEY the worker refuses to start.
 """
 from __future__ import annotations
 
 import argparse
+import functools
 import logging
 import os
 import socket
@@ -29,6 +33,8 @@ from typing import Any
 from sqlalchemy import Connection, Engine, func, insert, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.core.settings import Settings, get_settings
+from app.integrations.llm import LLMConfigError, make_clients
 from app.models.tables import Run, RunEvent
 from app.runs.states import RunStatus, assert_transition
 from app.runs.steps import (
@@ -39,9 +45,9 @@ from app.runs.steps import (
     SandboxFn,
     StepContext,
     error,
-    parse_stub,
 )
 from app.sandbox.runner import SANDBOX_TIMEOUT_S, run_sandbox
+from app.spec.parser import parse_prompt
 
 log = logging.getLogger("app.runs.worker")
 
@@ -126,8 +132,8 @@ class Worker:
         self,
         engine: Engine,
         *,
+        parse: ParseFn,  # required: no default that could call a real LLM by accident
         worker_id: str | None = None,
-        parse: ParseFn = parse_stub,
         sandbox: SandboxFn = run_sandbox,
         sandbox_timeout_s: int = SANDBOX_TIMEOUT_S,
         stale_after_s: float = DEFAULT_STALE_AFTER_S,
@@ -324,15 +330,27 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def make_parse(settings: Settings) -> ParseFn:
+    """The real parser bound to the configured client. Raises LLMConfigError."""
+    client, fallback = make_clients(settings)
+    return functools.partial(parse_prompt, client=client, fallback=fallback,
+                             deadline_s=settings.llm_deadline_s)
+
+
 def main(argv: list[str] | None = None) -> int:
     from app.core.db import make_engine
     from app.core.logging import configure_logging
 
     args = build_parser().parse_args(argv)
     configure_logging()
+    try:
+        parse = make_parse(get_settings())
+    except LLMConfigError as exc:
+        log.error("cannot start: %s", exc)
+        return 2
     engine = make_engine()
     try:
-        worker = Worker(engine, stale_after_s=args.stale_after, heartbeat_s=args.heartbeat,
+        worker = Worker(engine, parse=parse, stale_after_s=args.stale_after, heartbeat_s=args.heartbeat,
                         idle_s=args.idle, max_recoveries=args.max_recoveries)
         worker.run_forever(threading.Event())
     except ValueError as exc:

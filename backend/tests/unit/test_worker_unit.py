@@ -8,6 +8,7 @@ import time
 import pytest
 
 from app.core.logging import JsonFormatter
+from app.core.settings import Settings
 from app.runs import worker as worker_mod
 from app.runs.steps import DEMO_SPEC, parse_stub
 from app.runs.worker import Heartbeat, Worker
@@ -152,11 +153,11 @@ def test_heartbeat_marks_lost_and_exits_when_lease_is_gone():
 )
 def test_bad_worker_config_rejected(kw):
     with pytest.raises(ValueError):
-        Worker(engine=None, **kw)
+        Worker(engine=None, parse=parse_stub, **kw)
 
 
 def test_idle_wait_uses_configured_interval(monkeypatch):
-    w = Worker(engine=None, idle_s=0.25)
+    w = Worker(engine=None, parse=parse_stub, idle_s=0.25)
     monkeypatch.setattr(w, "run_once", lambda: False)
     waits = []
 
@@ -172,7 +173,7 @@ def test_idle_wait_uses_configured_interval(monkeypatch):
 
 
 def test_no_idle_wait_after_work(monkeypatch):
-    w = Worker(engine=None, idle_s=5)
+    w = Worker(engine=None, parse=parse_stub, idle_s=5)
     calls = iter([True, True, False])
     monkeypatch.setattr(w, "run_once", lambda: next(calls))
     waits = []
@@ -201,11 +202,39 @@ def test_cli_flags_reach_the_worker(monkeypatch):
         def dispose(self):
             pass
 
+    def parse(prompt):
+        raise AssertionError("not called")
+
     monkeypatch.setattr(worker_mod, "Worker", FakeWorker)
+    monkeypatch.setattr(worker_mod, "get_settings", lambda: None)  # no DATABASE_URL in CI's unit job
+    monkeypatch.setattr(worker_mod, "make_parse", lambda settings: parse)
     monkeypatch.setattr("app.core.db.make_engine", lambda: FakeEngine())
     assert worker_mod.main(["--stale-after", "3", "--heartbeat", "1", "--idle", "0.5",
                             "--max-recoveries", "2"]) == 0
-    assert seen == {"stale_after_s": 3.0, "heartbeat_s": 1.0, "idle_s": 0.5, "max_recoveries": 2}
+    assert seen == {"parse": parse, "stale_after_s": 3.0, "heartbeat_s": 1.0, "idle_s": 0.5,
+                    "max_recoveries": 2}
+
+
+@pytest.mark.parametrize("key", [None, "", "   "])
+def test_worker_refuses_to_start_with_gemini_and_no_key(monkeypatch, caplog, key):
+    settings = Settings(_env_file=None, database_url="postgresql://unused", llm_provider="gemini",
+                        llm_api_key=key)
+    monkeypatch.setattr(worker_mod, "get_settings", lambda: settings)
+    monkeypatch.setattr("app.core.logging.configure_logging", lambda: None)
+
+    def no_engine():
+        raise AssertionError("must refuse before connecting to the database")
+
+    monkeypatch.setattr("app.core.db.make_engine", no_engine)
+    with caplog.at_level(logging.ERROR, logger="app.runs.worker"):
+        assert worker_mod.main([]) == 2
+    assert "LLM_API_KEY" in caplog.text
+
+
+def test_worker_starts_with_fake_provider_and_no_key():
+    settings = Settings(_env_file=None, database_url="postgresql://unused", llm_provider="fake")
+    spec = worker_mod.make_parse(settings)("anything")
+    assert spec == parse_stub("anything")
 
 
 # --- logging ----------------------------------------------------------------------------

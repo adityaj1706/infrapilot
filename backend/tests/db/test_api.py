@@ -20,6 +20,7 @@ from app.api import runs as runs_module
 from app.api.main import create_app
 from app.models.seed import DEMO_USER_NAME
 from app.models.tables import Artifact, Project, Run, RunEvent, User
+from app.runs.steps import parse_stub
 from app.runs.worker import Worker
 from tests.db.test_worker import HAPPY_EVENTS, FakeSandbox
 
@@ -141,7 +142,7 @@ def test_project_run_status_and_files_end_to_end(client, committed_engine):
     assert client.get(f"/api/runs/{run_id}/files").json() == {"attempt": None, "files": []}
 
     # The worker (fake sandbox) takes it to READY; the API only reads the result.
-    assert Worker(committed_engine, sandbox=FakeSandbox()).run_once()
+    assert Worker(committed_engine, parse=parse_stub, sandbox=FakeSandbox()).run_once()
     run = client.get(f"/api/runs/{run_id}").json()
     assert run["status"] == "READY" and run["spec"]["name"] == "demo"
     assert [a["attempt_no"] for a in run["attempts"]] == [1]
@@ -263,7 +264,7 @@ def test_cancel_unclaimed_queued_run_is_immediate(client, committed_engine):
     assert run_row(committed_engine, run_id).status == "CANCELED"
     assert [(e.type, e.payload) for e in event_types(committed_engine, run_id)] == [
         ("status", {"from": "QUEUED", "to": "CANCELED"})]
-    assert Worker(committed_engine, sandbox=FakeSandbox()).claim() is None
+    assert Worker(committed_engine, parse=parse_stub, sandbox=FakeSandbox()).claim() is None
 
 
 @pytest.mark.parametrize("status,locked_by", [("PARSING", "w1"), ("VALIDATING", "w1"),
@@ -332,7 +333,7 @@ def test_claim_skips_a_run_while_cancel_holds_its_lock(client, committed_engine,
     t = threading.Thread(target=lambda: result.update(r=client.post(f"/api/runs/{run_id}/cancel")))
     t.start()
     assert inside.wait(10)
-    worker = Worker(committed_engine, sandbox=FakeSandbox())
+    worker = Worker(committed_engine, parse=parse_stub, sandbox=FakeSandbox())
     assert worker.claim() is None  # SKIP LOCKED: does not wait, does not take it
     release.set()
     t.join(10)
@@ -365,7 +366,7 @@ def race_claim_and_cancel(client, worker, run_id):
 
 
 def test_cancel_racing_a_claim_is_canceled_or_claimed_never_both(client, committed_engine):
-    worker = Worker(committed_engine, sandbox=FakeSandbox(), worker_id="racer")
+    worker = Worker(committed_engine, parse=parse_stub, sandbox=FakeSandbox(), worker_id="racer")
     outcomes = set()
     for i in range(25):
         run_id = submit(client, new_project(client, f"p{i}")).json()["run_id"]
@@ -390,7 +391,7 @@ def test_sse_streams_a_live_run_in_order_until_ready(client, committed_engine):
 
     def work():
         time.sleep(0.2)  # the stream is already polling a QUEUED run
-        Worker(committed_engine, sandbox=FakeSandbox()).run_once()
+        Worker(committed_engine, parse=parse_stub, sandbox=FakeSandbox()).run_once()
 
     t = threading.Thread(target=work)
     t.start()
@@ -401,10 +402,11 @@ def test_sse_streams_a_live_run_in_order_until_ready(client, committed_engine):
 
     *body, end = evs
     assert end == {"event": "end", "data": {"status": "READY"}} and "id" not in end
-    assert [(e["data"]["payload"]["from"], e["data"]["payload"]["to"]) for e in body] == HAPPY_EVENTS
+    assert [(e["data"]["payload"]["from"], e["data"]["payload"]["to"]) if e["data"]["type"] == "status"
+            else (e["data"]["type"],) for e in body] == HAPPY_EVENTS
     ids = [int(e["id"]) for e in body]
     assert ids == sorted(ids) and len(set(ids)) == len(ids)
-    assert all(e["data"]["id"] == int(e["id"]) and e["data"]["type"] == "status" for e in body)
+    assert all(e["data"]["id"] == int(e["id"]) for e in body)
 
 
 def test_sse_resume_with_last_event_id_sends_only_newer_events(client, committed_engine):
@@ -510,3 +512,16 @@ def test_key_lookup_wins_even_if_the_active_index_is_reported(client, committed_
         replay = runs_module._explain_conflict(conn, pid, "a private bucket", "k",
                                                runs_module.ONE_ACTIVE_INDEX)
     assert str(replay.run_id) == run_id
+
+
+def test_prompt_with_a_secret_is_refused_before_it_is_stored(client, committed_engine):
+    pid = new_project(client)
+    key_id = "AKIA" + "IOSFODNN7EXAMPL" + "E"  # built at runtime: no key-shaped literal in git
+    r = submit(client, pid, prompt=f"a private bucket; use {key_id}", key="k-secret")
+    assert_error(r, 422, "possible_secret")
+    assert "AWS access key ID" in r.json()["error"]["message"]
+    assert key_id not in r.text  # never echoed
+    with committed_engine.connect() as conn:
+        assert conn.scalar(select(func.count()).select_from(runs)) == 0
+    # A normal prompt that mentions passwords is accepted.
+    assert submit(client, pid, prompt="a postgres db with a strict password policy").status_code == 202
