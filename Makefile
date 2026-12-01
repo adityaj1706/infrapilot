@@ -1,4 +1,4 @@
-.PHONY: install api test test-integration test-acceptance test-db lint db migrate seed sandbox lock-sandbox
+.PHONY: install api test test-llm eval test-integration test-acceptance test-db lint db migrate seed sandbox lock-sandbox
 
 VENV := backend/.venv
 PY := $(VENV)/bin/python
@@ -16,6 +16,14 @@ api:
 
 test:
 	cd backend && .venv/bin/python -m pytest -q
+
+# Real LLM API calls (needs LLM_API_KEY). Never run in CI.
+test-llm:
+	cd backend && .venv/bin/python -m pytest -q -m llm tests/live
+
+# Scores the parser against backend/evals/cases.json with the real API (about 10-20 calls).
+eval:
+	cd backend && .venv/bin/python -m evals.run
 
 test-integration: sandbox
 	cd backend && .venv/bin/python -m pytest -q -m docker tests/integration

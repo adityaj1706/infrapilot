@@ -19,17 +19,20 @@ from typing import Any
 import docker.errors
 import requests
 from sqlalchemy import Connection, Engine, delete, func, select, update
+from sqlalchemy import insert as plain_insert
 from sqlalchemy.dialects.postgresql import insert
 
-from app.models.tables import Artifact, Run, RunAttempt
+from app.models.tables import Artifact, Run, RunAttempt, RunEvent
 from app.runs.states import RunStatus
 from app.sandbox import outcome as sandbox_outcome
 from app.sandbox.runner import SandboxError, SandboxResult
 from app.spec.models import InfraSpec
+from app.spec.parser import LLMInvalidOutput, LLMUnavailable
 from app.terraform.renderer import render
 
 S = RunStatus
 runs = Run.__table__
+events = RunEvent.__table__
 attempts = RunAttempt.__table__
 artifacts = Artifact.__table__
 
@@ -40,8 +43,8 @@ MAX_ERROR_MESSAGE = 2000
 ParseFn = Callable[[str], InfraSpec]
 SandboxFn = Callable[[dict[str, str], int, str], SandboxResult]
 
-# STUB until the LLM parser task: every prompt becomes this one fixed spec.
-# One private bucket and no NAT gateway, so it validates quickly and offline.
+# A fixed spec for tests and LLM_PROVIDER=fake: one private bucket and no NAT
+# gateway, so it renders and validates quickly and offline.
 DEMO_SPEC: dict[str, Any] = {
     "name": "demo",
     "region": "us-east-1",
@@ -51,8 +54,13 @@ DEMO_SPEC: dict[str, Any] = {
 }
 
 
+SUPPORTED_SUMMARY = "Supported: S3 buckets and one PostgreSQL database (AWS)."
+SERVICES_NOT_YET = ("API/service components are not supported yet; buckets and PostgreSQL "
+                    "databases are. Remove the service from the request and try again.")
+
+
 def parse_stub(prompt: str) -> InfraSpec:
-    """STUB parser: ignores the prompt and returns DEMO_SPEC."""
+    """Fixed parser for tests: ignores the prompt and returns DEMO_SPEC."""
     return InfraSpec.model_validate(DEMO_SPEC)
 
 
@@ -92,12 +100,28 @@ def _set_run(conn: Connection, run_id: uuid.UUID, **values: Any) -> None:
 
 
 def parsing(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
-    spec = ctx.parse(run.prompt)
+    try:
+        spec = ctx.parse(run.prompt)
+    except LLMUnavailable as exc:
+        return Outcome(S.FAILED, error=error(S.PARSING, "llm_unavailable", str(exc)))
+    except LLMInvalidOutput as exc:
+        return Outcome(S.FAILED, error=error(S.PARSING, "llm_invalid_output", str(exc)))
     data = spec.model_dump(mode="json")
+    summary = {
+        "services": len(spec.services), "databases": len(spec.databases), "buckets": len(spec.buckets),
+        "assumptions": len(spec.assumptions), "unsupported": len(spec.unsupported),
+    }
 
     def write(c: Connection) -> None:
+        # Stored on REJECTED too, so the unsupported reasons can be shown.
         _set_run(c, run.id, spec=data, explicit_paths=list(spec.explicit))
+        c.execute(plain_insert(events).values(run_id=run.id, type="parsed", payload=summary))
 
+    if not spec.has_components:
+        reasons = "; ".join(f"{u.request}: {u.reason}" for u in spec.unsupported)
+        message = f"Nothing in the request is supported ({reasons or 'no components found'}). " \
+                  f"{SUPPORTED_SUMMARY}"
+        return Outcome(S.REJECTED, write, error(S.PARSING, "unsupported", message))
     return Outcome(S.GENERATING, write)
 
 
@@ -105,10 +129,9 @@ def generating(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
     if run.spec is None:
         raise RuntimeError("run has no spec in GENERATING")
     spec = InfraSpec.model_validate(run.spec)
-    try:
-        files = render(spec)
-    except NotImplementedError as exc:
-        return Outcome(S.FAILED, error=error(S.GENERATING, "unsupported", str(exc)))
+    if spec.services:  # no service template yet; say so plainly instead of a renderer error
+        return Outcome(S.FAILED, error=error(S.GENERATING, "unsupported", SERVICES_NOT_YET))
+    files = render(spec)
 
     def write(c: Connection) -> None:
         stmt = insert(attempts).values(

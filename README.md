@@ -62,6 +62,35 @@ unsupported, or `--out` is refused; on 1 and 3 they are kept for inspection.
 | 3 | sandbox problem: SandboxError, Docker unavailable, timeout, out of memory, or the Checkov scan did not complete |
 | 130 | interrupted with Ctrl+C |
 
+## From a prompt (LLM parser)
+
+The worker's PARSING step turns the prompt into an `InfraSpec` with Gemini
+(`gemini-3.5-flash-lite` by default, set with `LLM_MODEL`). Put a free key from
+Google AI Studio in `.env` as `LLM_API_KEY`. With `LLM_PROVIDER=gemini` and no
+key, the worker refuses to start. `LLM_PROVIDER=fake` needs no key and parses
+every prompt to a fixed demo spec.
+
+```
+make db migrate seed
+cd backend && .venv/bin/python -m app.runs.worker &
+.venv/bin/python -m app.runs.enqueue --prompt "a private bucket called release-artifacts and a Postgres database"
+```
+
+- Supported today: S3 buckets and one PostgreSQL database (plus the network).
+  The parser also understands API/service requests, but **the service template
+  does not exist yet**, so such runs fail in GENERATING with "API/service
+  components are not supported yet; buckets and PostgreSQL databases are".
+- Anything else (other clouds, caches, queues, Kubernetes, ...) is listed as
+  unsupported. If nothing in the prompt is supported, the run ends REJECTED
+  with the reasons.
+- `make eval` scores the parser on 10 prompts with the real API (results in
+  `backend/evals/README.md`). `make test-llm` runs one live test. Neither
+  runs in CI, and `make test` needs no key.
+
+**Privacy:** on the free Gemini tier, Google may use requests to improve its
+products. Prompts are sent to Google as written, so never put secrets,
+credentials or confidential details in a prompt.
+
 ## What this does not do
 
 It never runs `terraform plan` or `apply` and holds no AWS credentials.
