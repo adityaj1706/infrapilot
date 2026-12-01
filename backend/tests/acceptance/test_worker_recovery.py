@@ -106,7 +106,7 @@ def test_killed_worker_run_finishes_exactly_once(committed_engine, db_url, tmp_p
 
     seq = [describe(t, p) for t, p in evs]
     assert seq == [
-        ("QUEUED", "PARSING"), ("parsed", len(parse_stub("").buckets)),
+        ("created", "QUEUED"), ("QUEUED", "PARSING"), ("parsed", len(parse_stub("").buckets)),
         ("PARSING", "GENERATING"), ("GENERATING", "VALIDATING"),
         ("recovered", "VALIDATING"),
         ("VALIDATING", "ESTIMATING"), ("ESTIMATING", "READY"),
