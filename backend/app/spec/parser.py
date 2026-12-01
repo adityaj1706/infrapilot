@@ -15,9 +15,9 @@ fallback). Each call's timeout is capped by the time left; when none is left
 the parse raises LLMUnavailable. The parser never edits the model's values:
 it validates them or asks again.
 
-The schema is sent as Pydantic generates it. Gemini accepted it unchanged
-(gemini-3.5-flash-lite, 2026-12-01); whatever the provider does not enforce,
-Pydantic does here.
+The schema sent is Pydantic's with every "default" keyword removed (see
+llm_schema). Pydantic still applies the defaults when it validates, and
+enforces whatever the provider does not.
 
 Never logged: the prompt, the model output, the key, or a provider's error
 message (only the exception type and status code).
@@ -30,6 +30,7 @@ import random
 import re
 import time
 from collections.abc import Callable
+from typing import Any
 
 from pydantic import ValidationError
 
@@ -44,7 +45,26 @@ DEFAULT_DEADLINE_S = 60.0
 MAX_ERRORS_SHOWN = 10
 MAX_ECHOED_OUTPUT = 4000
 
-SCHEMA = InfraSpec.model_json_schema()
+def llm_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """A copy of `schema` without "default" keywords.
+
+    Defaults are filled in by Pydantic afterwards; showing them to the model
+    gives it a secure value to fall back to when the request states another
+    one. Keys inside "properties" are field names, not keywords, so a field
+    called "default" would be kept.
+    """
+    def strip(node: Any, in_properties: bool = False) -> Any:
+        if isinstance(node, dict):
+            return {k: strip(v, k == "properties" and not in_properties)
+                    for k, v in node.items() if in_properties or k != "default"}
+        if isinstance(node, list):
+            return [strip(v) for v in node]
+        return node
+
+    return strip(schema)
+
+
+SCHEMA = llm_schema(InfraSpec.model_json_schema())
 
 
 class ParseError(Exception):

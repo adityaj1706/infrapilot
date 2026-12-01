@@ -62,7 +62,7 @@ class FakeSandbox:
         return self.outcome
 
 
-def new_run(engine, **values) -> uuid.UUID:
+def new_run(engine, prompt="a bucket", **values) -> uuid.UUID:
     """A committed run in its own project (one active run per project)."""
     with engine.begin() as conn:
         user_id = conn.execute(User.__table__.insert().values(name="u").returning(User.id)).scalar_one()
@@ -70,7 +70,7 @@ def new_run(engine, **values) -> uuid.UUID:
             Project.__table__.insert().values(user_id=user_id, name="p").returning(Project.id)
         ).scalar_one()
         return conn.execute(
-            runs.insert().values(project_id=project_id, prompt="a bucket", **values).returning(runs.c.id)
+            runs.insert().values(project_id=project_id, prompt=prompt, **values).returning(runs.c.id)
         ).scalar_one()
 
 
@@ -212,6 +212,24 @@ def test_unsupported_prompt_is_rejected_with_reasons(committed_engine):
     assert status_events(eng, run_id) == [("QUEUED", "PARSING"), ("parsed",), ("PARSING", "REJECTED")]
     assert parsed_payload(eng, run_id)["unsupported"] == 1
     assert count(eng, artifacts, run_id) == 0 and sandbox.calls == []
+
+
+def test_prompt_with_a_secret_is_rejected_before_the_llm(committed_engine):
+    eng = committed_engine
+    token = "ghp_" + "Z9" * 18  # built at runtime: no token-shaped literal in git
+    run_id = new_run(eng, prompt=f"a bucket; push with {token}")  # stored directly, bypassing the API
+    client, parse = llm_parse()  # empty script: any LLM call would fail the test
+    make_worker(eng, parse=parse).run_once()
+
+    run = get_run(eng, run_id)
+    assert run.status == "REJECTED" and run.locked_by is None and run.spec is None
+    assert run.error["state"] == "PARSING" and run.error["class"] == "possible_secret"
+    assert "GitHub token" in run.error["message"] and token not in run.error["message"]
+    assert client.calls == []
+    assert status_events(eng, run_id) == [("QUEUED", "PARSING"), ("PARSING", "REJECTED")]
+    with eng.connect() as conn:
+        payloads = conn.scalars(select(events.c.payload).where(events.c.run_id == run_id)).all()
+    assert token not in json.dumps(payloads)
 
 
 @pytest.mark.parametrize("script, cls", [

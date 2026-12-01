@@ -27,7 +27,8 @@ class Settings(BaseSettings):
     # its client, so the API and the tests never need one.
     llm_provider: Literal["gemini", "fake"] = "gemini"
     llm_api_key: SecretStr | None = None
-    llm_model: str = "gemini-3.5-flash-lite"
+    # Kept every stated value in the evals; 3.5-flash-lite replaced insecure ones (evals/README.md).
+    llm_model: str = "gemini-3.6-flash"
     llm_timeout_s: float = 30.0  # one HTTP call
     llm_deadline_s: float = 60.0  # the whole parse: retries, backoff, re-ask, fallback
     # Tried once when the primary model's retries end in transient errors. Unset = none.

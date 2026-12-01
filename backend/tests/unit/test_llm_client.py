@@ -129,7 +129,7 @@ def test_fallback_client_only_when_configured(monkeypatch, fallback, expected):
     monkeypatch.setattr(genai, "Client", lambda **kw: SimpleNamespace(models=None))
     primary, fb = make_clients(settings(llm_provider="gemini", llm_api_key=KEY,
                                         llm_fallback_model=fallback))
-    assert primary._model == "gemini-3.5-flash-lite"
+    assert primary._model == "gemini-3.6-flash"
     assert (fb._model if fb else None) == expected
 
 

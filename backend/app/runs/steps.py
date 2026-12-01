@@ -28,6 +28,7 @@ from app.sandbox import outcome as sandbox_outcome
 from app.sandbox.runner import SandboxError, SandboxResult
 from app.spec.models import InfraSpec
 from app.spec.parser import LLMInvalidOutput, LLMUnavailable
+from app.spec.secrets import find_secret, secret_message
 from app.terraform.renderer import render
 
 S = RunStatus
@@ -100,6 +101,10 @@ def _set_run(conn: Connection, run_id: uuid.UUID, **values: Any) -> None:
 
 
 def parsing(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
+    # Defence in depth: the API and enqueue already refuse these, but a run can be
+    # stored another way (or before the check existed). Never send it to the LLM.
+    if (kind := find_secret(run.prompt)) is not None:
+        return Outcome(S.REJECTED, error=error(S.PARSING, "possible_secret", secret_message(kind)))
     try:
         spec = ctx.parse(run.prompt)
     except LLMUnavailable as exc:

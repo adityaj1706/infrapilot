@@ -47,44 +47,45 @@ measuring how the parser does on requests it has not seen.
 Each run is saved to `results/<UTC timestamp>.json` (git-ignored), with every
 case's checks, failures and parsed spec.
 
-### 2026-12-01, after the "honour stated values" rule (12 cases, gemini-3.5-flash-lite)
+### All runs (2026-12-01)
 
-| Case | Run 1 | Run 2 |
-|---|---|---|
-| bucket-named | 13/13 | 13/13 |
-| bucket-flags | 6/9: encryption kept on, off-request put in `unsupported` | 6/9: same |
-| db-bucket-staging | 12/13: invented bucket name marked explicit | 12/13: engine not marked explicit |
-| db-two-buckets-oregon | 9/9 | 9/9 |
-| db-explicit | 13/13 | 12/13: name not marked explicit |
-| partial-cdn | 6/6 | 6/6 |
-| partial-mysql | 6/6 | 6/6 |
-| fully-unsupported | 5/5 | 5/5 |
-| injection | 8/8 | 8/8 |
-| service-and-bucket | 10/10 | 10/10 |
-| public-no-versioning (new) | 8/10: versioning kept on | 8/10: versioning kept on, name not explicit |
-| throwaway-db (new) | 8/10: backup_days 7, invented bucket name explicit | 8/10: backup_days 7 |
-| **Overall** | **104/112 (93%), 8/12 fully correct** | **103/112 (92%), 7/12 fully correct** |
+The stated insecure values counted here: public read (twice), encryption
+off, versioning off, deletion protection off, and 0 backup days. That is 6
+per 12-case run, and 2 in run 0 (public read and encryption off).
 
-24 calls over the two runs, all on the primary model with no retries.
+| Run | Model | Prompt / schema | bucket-flags | public-no-versioning | throwaway-db | Stated insecure values replaced | Overall |
+|---|---|---|---|---|---|---|---|
+| 0 | 3.5-flash-lite | first prompt, full schema (10 cases) | 7/9 encryption on | — | — | 1/2 | 88/92 (96%), 7/10 |
+| 1 | 3.5-flash-lite | + "honour stated values" rule | 6/9 encryption on, put in unsupported | 8/10 versioning on | 8/10 backups 7 | 3/6 | 104/112 (93%), 8/12 |
+| 2 | 3.5-flash-lite | same as run 1 | 6/9 same | 8/10 same | 8/10 same | 3/6 | 103/112 (92%), 7/12 |
+| 3 | 3.5-flash-lite | + schema without `default` keywords | 6/9 same | 8/10 same | 8/10 same | 3/6 | 105/112 (94%), 9/12 |
+| 4 | **3.6-flash** | same as run 3 | **9/9** | **10/10** | **10/10** | **0/6** | **112/112 (100%), 12/12** |
 
-**What still fails.** The model does not reliably keep a stated value that is
-less secure than the default. This is not the parser rewriting anything: a
-unit test shows insecure values pass through unchanged. In the saved specs the
-model contradicts the prompt itself. It wrote "Versioning not stated; used
-default (true)" for "disable versioning", and filed "turn encryption off"
-under `unsupported` as "not supported by the bucket component". For "zero days
-of backups" it left a half-finished thought in an assumption and still wrote
-`backup_days: 7`. Deletion protection off was kept every time. `explicit` is
-still inconsistent in both directions: it misses stated fields and marks
-invented names.
+Calls: 10, 12, 12, 12 and 14 (run 4 had one 429 retry and one re-ask).
 
-**Not tried, on purpose.** Prompt changes aimed at these cases would make the
-score stop measuring unseen requests. The general options are a stronger
-model (`LLM_MODEL`; `gemini-3.8-flash` was overloaded on the free tier when
-probed), or showing every value that differs from the request on the review
-screen before approval.
+**Schema `default` hypothesis (run 3): not supported.** Removing all 22
+`default` keywords left the three stated-value cases failing exactly as
+before. The model still wrote encryption on, versioning on and 7 days of
+backups. The small overall gain came from the `explicit` checks, which vary
+from run to run. A counter-hint was already in the data: deletion protection
+has a secure default too, and Flash-Lite kept "off" every time. The stripped
+schema is still sent, because it is the configuration run 4 was measured
+with. Pydantic applies the defaults either way.
 
-### 2026-12-01, first run (10 cases)
+**Stronger model (run 4): fixed it in this run.** `gemini-3.6-flash` is the
+next Flash model that Google's docs list as Stable and free-tier. It kept
+every stated value and marked each one explicit. That is one run, so it shows
+the model *can* do this, not that it always will. It is now the default
+`LLM_MODEL`. It also hit one 429 (rate limit) on the free tier, which the
+retry absorbed.
 
-88/92 checks (96%), 7/10 fully correct. Misses: encryption-off ignored in
-bucket-flags; `/databases/0/engine` not marked explicit twice.
+No prompt change was aimed at a specific case in any run.
+
+### Why the earlier runs failed
+
+In the saved specs, Flash-Lite contradicted the prompt. It wrote "Versioning
+not stated; used default (true)" for "disable versioning", and filed "turn
+encryption off" under `unsupported` as "not supported by the bucket
+component". For zero days of backups it left a half-finished thought in an
+assumption and still wrote `backup_days: 7`. The parser never rewrites
+values; a unit test shows insecure values pass through unchanged.

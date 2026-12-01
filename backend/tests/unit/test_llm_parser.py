@@ -19,6 +19,7 @@ from app.spec.parser import (
     SYSTEM_PROMPT,
     LLMInvalidOutput,
     LLMUnavailable,
+    llm_schema,
     parse_prompt,
     wrap_prompt,
 )
@@ -393,3 +394,45 @@ def test_fallback_gets_the_remaining_budget_as_timeout():
     fallback = FakeLLMClient([out(BUCKET)])
     parse_prompt("x", primary, fallback=fallback, sleep=clock.sleep, clock=clock)
     assert 0 < fallback.calls[0]["timeout_s"] == pytest.approx(60 - clock.t)
+
+
+# --- schema sent to the model ----------------------------------------------------------------------
+
+def _keys(node):
+    if isinstance(node, dict):
+        for k, v in node.items():
+            yield k
+            yield from _keys(v)
+    elif isinstance(node, list):
+        for v in node:
+            yield from _keys(v)
+
+
+def test_schema_sent_has_no_defaults_but_is_otherwise_unchanged():
+    full = InfraSpec.model_json_schema()
+    assert "default" in set(_keys(full)) and "default" not in set(_keys(SCHEMA))
+    bucket = SCHEMA["$defs"]["Bucket"]["properties"]
+    assert bucket["encryption"] == {"title": "Encryption", "type": "boolean"}
+    assert SCHEMA["$defs"]["Database"]["properties"]["backup_days"]["maximum"] == 35  # bounds kept
+    assert SCHEMA["properties"].keys() == full["properties"].keys()
+
+
+def test_strip_keeps_a_field_named_default():
+    schema = {"properties": {"default": {"type": "string", "default": "x"}}, "default": {}}
+    assert llm_schema(schema) == {"properties": {"default": {"type": "string"}}}
+
+
+def test_defaults_still_applied_by_pydantic_when_the_model_omits_fields():
+    spec, _, _ = run([out({"name": "shop", "buckets": [{"name": "files"}]})])
+    b = spec.buckets[0]
+    assert (b.encryption, b.versioning, b.public_read) == (True, True, False)
+
+
+def test_step_rejects_a_secret_without_calling_the_llm():
+    client = FakeLLMClient([])  # any call would fail: the script is empty
+    ctx = StepContext(parse=lambda p: parse_prompt(p, client), sandbox=None, sandbox_timeout_s=1)
+    key_id = "AKIA" + "Q" * 16
+    o = parsing(ctx, None, view(prompt=f"a bucket; key {key_id}"))
+    assert o.next_status == S.REJECTED and o.write is None and client.calls == []
+    assert o.error["class"] == "possible_secret" and "AWS access key ID" in o.error["message"]
+    assert key_id not in o.error["message"]
