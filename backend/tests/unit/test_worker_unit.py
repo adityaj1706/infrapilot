@@ -206,6 +206,7 @@ def test_cli_flags_reach_the_worker(monkeypatch):
         raise AssertionError("not called")
 
     monkeypatch.setattr(worker_mod, "Worker", FakeWorker)
+    monkeypatch.setattr(worker_mod, "get_settings", lambda: None)  # no DATABASE_URL in CI's unit job
     monkeypatch.setattr(worker_mod, "make_parse", lambda settings: parse)
     monkeypatch.setattr("app.core.db.make_engine", lambda: FakeEngine())
     assert worker_mod.main(["--stale-after", "3", "--heartbeat", "1", "--idle", "0.5",
