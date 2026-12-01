@@ -78,19 +78,133 @@ expected specs with the real provider.
 Prompt box, live timeline, spec view, file viewer.
 Accept: the example prompt in the browser reaches READY. Week-2 demo.
 
-## Weeks 3 to 5
-Write these tasks at the end of week 2 from blueprint section 13, in the
-same format: scope, files, acceptance check.
+## Week 3: findings and repair
+Blueprint: sections 5, 6, 14.
 
-Carry-over from Task 8, for the publish (approve) task: `POST /runs/{id}/approve`
-must return 409 when another run in the project is active. READY is not in
-ACTIVE, so a new run can start while one waits for approval, and
-READY -> PUBLISHING then violates `uq_runs_one_active_per_project`: catch that
-violation and answer 409 with the active run's id, as submit does.
+### Task 11: Finding normalisers and the findings endpoint
+- `app/findings/normalise.py`: Checkov JSON and `terraform validate -json`
+  / `fmt` results to `Finding`. Checkov must emit JSON: change its argv in
+  `sandbox/runner.py` (still a fixed list; say why in the PR).
+- `app/findings/rules.py`: the classification table (check_id to class) and
+  a documented baseline file for `accepted_baseline` skips.
+- VALIDATING stores the findings on the attempt (`run_attempts.findings`).
+  A template error (`validate`/`fmt` failure) stays `internal`: FAILED.
+- `GET /runs/{id}/findings` with optional `?attempt=`, owner-scoped (404).
+- Fixtures: recorded Checkov and `validate` output in `tests/fixtures/`.
+Accept: recorded tool output maps to the expected findings (including an
+unknown check and a malformed report); a run's attempt in the database holds
+classified findings; the endpoint returns them and 404s for another user.
 
-Carry-over from Task 4, for the generated-README task: the generated
-`README.md` must explain the database final snapshot (always taken, named
-`<identifier>-final-<creation time>`, kept by AWS and billed until deleted),
-how to delete an old final snapshot before destroying a recreated database
-again, and that `deletion_protection` must be applied as `false` before
-`terraform destroy`.
+### Task 12: Repair loop (rule table, lock, cap, progress)
+- `app/findings/repair.py`: `auto_fix` rules map a finding to spec patches.
+  All patches go through `apply_patches` (unchanged). A patch on an explicit
+  path is refused and the finding becomes `needs_user`.
+- REPAIRING state in the worker: VALIDATING -> REPAIRING when fixable
+  findings remain and attempts < 3; REPAIRING -> GENERATING when a patch is
+  accepted; -> ESTIMATING on no progress (spec hash seen before, or fixable
+  count did not drop, using `made_progress`). Each attempt stores its spec,
+  patches and findings. Each patch writes a `repair` event.
+- No LLM repair (`llm_fix` stays open; P1).
+Accept: a spec with insecure defaults is repaired in the timeline; a locked
+field becomes a user decision; a repeated spec hash stops the loop; the loop
+stops at three attempts and the run still reaches READY with open findings.
+Tests for each, plus an illegal-transition case.
+
+### Task 13: Service template
+Blueprint: section 6. Cut first if behind (section 13).
+- `service_<name>.tf` (ECS Fargate, ALB, security groups, target-tracking
+  autoscaling, log group, task role), `variables.tf` (container image,
+  optional certificate ARN), `grants` as least-privilege IAM on the task role.
+  The database security group admits only the service security group.
+- Remove the GENERATING failure for specs with services.
+- Golden tests for 2 specs; one sandbox validation test.
+Accept: network + service + database + bucket validates in the sandbox; its
+Checkov findings are classified and the repair loop runs on them.
+
+### Task 14: Findings tab and repair timeline
+Blueprint: section 11.
+- Timeline: one entry per repair attempt with finding, patch
+  (`encryption: false -> true`) and whether a rule made it.
+- Spec tab: "Changed by repair" tag. Findings tab: Fixed, Needs your
+  decision, Accepted baseline. Attempt selector on the Files tab.
+- Regenerate API types (`make api-types`). Vitest for the grouping logic.
+Accept: the Task 12 demo spec shows its repairs and open decisions in the
+browser. Week-3 demo.
+
+## Week 4: review and publish
+Blueprint: sections 4, 7, 9, 11.
+
+### Task 15: Infracost estimate
+- A second, tiny image with egress allowed and only the Infracost key
+  (worker env). No files from the user's machine, no other secrets.
+- ESTIMATING runs it on the final files; on any failure records cost as
+  unavailable and continues (never blocks). Cache results per spec hash.
+- `app/integrations/infracost.py`; Cost tab with the label "Infracost
+  estimate, list prices, excludes usage-based charges" or "Cost unavailable".
+Accept: with a key, a run shows a real monthly cost; without one, "Cost
+unavailable" and the run still reaches READY. Tests with recorded Infracost
+JSON (success, error, timeout).
+
+### Task 16: Approve endpoint and review flow
+- `POST /runs/{id}/approve` with `{accepted_findings: [{check_id, resource,
+  reason}]}`: 409 unless READY; 409 while a high-severity `needs_user`
+  finding is not accepted with a written reason; READY -> PUBLISHING via
+  `assert_transition`, with an event, in one transaction.
+- Carry-over from Task 8: approve must return 409 when another run in the
+  project is active. READY is not in ACTIVE, so a new run can start while one
+  waits for approval, and READY -> PUBLISHING then violates
+  `uq_runs_one_active_per_project`: catch that violation and answer 409 with
+  the active run's id, as submit does.
+- Footer bar: "Create pull request", enabled only in READY with no
+  unaccepted blockers; reasons entered per blocker.
+Accept: API tests for not-READY, unaccepted blocker, accepted blocker,
+another active run (409, nothing written), and success.
+
+### Task 17: GitHub publisher and generated README
+- `app/integrations/github.py`: Git Data API (blobs, tree, commit, ref) so
+  all files land in one commit; branch `infrapilot/run-<short id>`; an
+  existing branch or PR is reused. Token from the worker env only; never sent
+  to the LLM, the sandbox or the browser.
+- PUBLISHING -> PUBLISHED, or back to READY with the error shown.
+  `GET /runs/{id}/pr` returns `{url, number, branch}` or 404. PR link in UI.
+- Generated `README.md` (template): summary, assumptions, unsupported asks,
+  accepted findings with reasons, cost.
+- Carry-over from Task 4: the generated `README.md` must explain the
+  database final snapshot (always taken, named
+  `<identifier>-final-<creation time>`, kept by AWS and billed until deleted),
+  how to delete an old final snapshot before destroying a recreated database
+  again, and that `deletion_protection` must be applied as `false` before
+  `terraform destroy`.
+Accept: approving a run opens a real PR in a test repository with summary
+and cost. Mocked-HTTP tests: success, 401, 422 branch exists, PR exists.
+Week-4 demo.
+
+## Week 5: hardening and proof
+Blueprint: sections 7, 11, 14, 16.
+
+### Task 18: Sandbox hardening and container cleanup
+- Close the known gap: read-only root filesystem with a size-limited
+  writable work area.
+- Remove orphaned sandbox containers, only for runs that are finished or
+  stale in the database (labels `infrapilot.sandbox`, `infrapilot.run_id`).
+Accept: Docker tests: a write outside the work area fails; a run that
+fills the work area fails cleanly; timeout and no-network tests still pass;
+cleanup removes a finished run's container and keeps an active run's.
+
+### Task 19: Failure states, replay mode and an end-to-end test
+- UI for REJECTED, FAILED (Retry creates a new run), CANCELED, and the
+  "Reconnecting" hint after 3 s.
+- Replay mode: recorded LLM and Infracost responses, real sandbox, real UI.
+- One Playwright flow in replay mode: prompt to READY to PR link (mocked
+  GitHub).
+Accept: the Playwright flow passes offline; each failure state renders.
+
+### Task 20: Docs and fresh-clone demo
+- README with the static-validation limits (section 6), architecture doc,
+  ADRs for the fixed decisions, demo recording, eval results (`make eval`).
+- `docker compose up` brings up the whole demo.
+Accept: fresh clone to working demo in under 10 minutes, timed.
+
+## Week 6: buffer
+Fix what slipped, then P1 items in the order of blueprint section 12.
+Accept: the full suite passes three times in a row; nothing in P0 is flaky.
