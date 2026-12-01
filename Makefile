@@ -1,4 +1,4 @@
-.PHONY: install api test test-llm eval test-integration test-acceptance test-db lint db migrate seed sandbox lock-sandbox
+.PHONY: install api web api-types test test-llm eval test-integration test-acceptance test-db lint db migrate seed sandbox lock-sandbox
 
 VENV := backend/.venv
 PY := $(VENV)/bin/python
@@ -13,6 +13,16 @@ API_HOST ?= 127.0.0.1
 API_PORT ?= 8000
 api:
 	cd backend && .venv/bin/python -m uvicorn --factory app.api.main:create_app --host $(API_HOST) --port $(API_PORT)
+
+# Frontend dev server on http://localhost:5173 (talks to make api).
+web:
+	cd frontend && (test -d node_modules || npm ci) && npm run dev
+
+# Regenerate frontend/src/api/schema.d.ts from the API's OpenAPI schema (no database needed).
+# CI runs this and fails if the committed file differs.
+api-types:
+	cd backend && .venv/bin/python -m app.api.openapi > ../frontend/openapi.json
+	cd frontend && npm run gen:api
 
 test:
 	cd backend && .venv/bin/python -m pytest -q

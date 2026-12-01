@@ -48,3 +48,32 @@ jobs:
           python-version: "3.11"
       - run: make install
       - run: make test-db
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: frontend/.nvmrc
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - run: npm ci
+      # The committed API types must match the backend's OpenAPI schema.
+      - name: API types are up to date
+        working-directory: .
+        run: |
+          make install
+          make api-types
+          git diff --exit-code -- frontend/src/api/schema.d.ts || {
+            echo "::error::frontend/src/api/schema.d.ts is stale: run 'make api-types' and commit it"; exit 1; }
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build

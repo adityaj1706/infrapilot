@@ -53,7 +53,7 @@ backend/app/findings/      normalisers, rule table, repair planner
 backend/app/integrations/  llm.py, github.py, infracost.py
 backend/tests/             unit/, integration/, fixtures/
 sandbox/                   image for terraform/checkov
-frontend/                  React + Vite (created in week 2)
+frontend/                  React + Vite + TS run page (Task 10)
 ```
 
 ## Commands
@@ -67,6 +67,8 @@ make migrate     alembic upgrade head (DATABASE_URL)
 make seed        create the demo user (idempotent)
 make test-db     PostgreSQL tests (marker: db; needs make db)
 make api         HTTP API on 127.0.0.1:8000 (needs make db, migrate, seed)
+make web         frontend dev server on localhost:5173 (VITE_API_BASE)
+make api-types   regenerate frontend/src/api/schema.d.ts (CI checks it)
 make sandbox     build the sandbox image
 make test-integration  build the image, run Docker tests (marker: docker)
 make test-acceptance   worker crash/recovery test (markers: docker and db; needs make db)
@@ -91,7 +93,11 @@ Sandbox known gap: writable root filesystem and no total disk quota (P1).
 API (`make api`, `app/api/`): projects, submit (Idempotency-Key), run status,
 files, cancel, SSE events (`event: end` closes the stream at READY or a
 terminal state). Demo user only; 503 `demo_user_missing` until `make seed`.
-No approve endpoint yet (publish task).
+No approve endpoint yet (publish task). Every new run starts with a
+`created` event (API submit and enqueue, same transaction).
+Web (`make web`, `frontend/`): home (projects, prompt, examples) and run page
+(timeline via SSE, Spec tab with You asked/Assumed tags, Files tab with Shiki).
+Vitest for pure logic in `src/lib/`; no Playwright yet. Types come from OpenAPI.
 Worker (`python -m app.runs.worker`, `python -m app.runs.enqueue --prompt`):
 PARSING calls the LLM (`app/spec/parser.py`, `app/integrations/llm.py`; Gemini,
 or `LLM_PROVIDER=fake` for the fixed `DEMO_SPEC`); unsupported-only prompts end

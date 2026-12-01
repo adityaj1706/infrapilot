@@ -23,6 +23,28 @@ make seed      # create the demo user
 make test-db   # schema tests; use a separate infrapilot_test database
 ```
 
+## Web app (local demo)
+
+Four terminals from the repo root (copy `.env.example` to `.env` first; Node 22.22+ for the frontend):
+
+```
+make install && make db && make migrate && make seed   # once
+make api                                               # 1: API on http://127.0.0.1:8000
+cd backend && .venv/bin/python -m app.runs.worker      # 2: worker (needs Docker + make sandbox)
+make web                                               # 3: UI on http://localhost:5173
+```
+
+Open http://localhost:5173, create a project, click an example prompt and
+Submit. The run page shows the live timeline (SSE), the parsed spec with
+"You asked" / "Assumed" tags, and the generated files.
+
+- `VITE_API_BASE` sets the API the UI calls (default `http://127.0.0.1:8000/api`);
+  put it in `frontend/.env.local` or the environment before `make web`.
+  The API's CORS allows only `http://localhost:5173` and `http://127.0.0.1:5173`.
+- `make api-types` regenerates `frontend/src/api/schema.d.ts` from the API's
+  OpenAPI schema; CI fails if the committed file is stale.
+- Frontend checks: `cd frontend && npm run typecheck && npm run lint && npm test && npm run build`.
+
 ## Quick demo
 
 Render an example spec and validate it in the offline sandbox (needs Docker;
@@ -106,9 +128,12 @@ stated insecure values per run:
 - `gemini-3.6-flash`, now the default, replaced 0 of 6 in its one run.
 
 One run doesn't prove the rate is zero, so check the parsed spec before
-approving. Planned mitigation: the run page's Spec tab tags every field
-"You asked" or "Assumed", so a replaced value shows up as Assumed. "Re-run
-with changes" then starts a corrected child run (blueprint sections 11 and 8).
+approving. The run page's Spec tab tags every field "You asked" (its JSON
+pointer, or a parent's, is in the model's `explicit` list) or "Assumed". A
+stated value the model dropped from `explicit` shows up as Assumed. The tag
+cannot catch a value the model changed while still listing its pointer, so
+read the values, not only the tags. "Re-run with changes" (a corrected child
+run, blueprint sections 11 and 8) is not built yet.
 Details are in `backend/evals/README.md`.
 
 ## What this does not do
