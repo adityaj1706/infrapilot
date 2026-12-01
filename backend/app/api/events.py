@@ -25,6 +25,7 @@ from sqlalchemy import Engine, select
 
 from app.api.deps import EngineDep, UserIdDep, assert_run_visible, runs
 from app.api.errors import ApiError
+from app.api.schemas import RunEventOut
 from app.models.tables import RunEvent
 from app.runs.states import TERMINAL, RunStatus
 
@@ -95,10 +96,22 @@ async def stream_events(request: Request, engine: Engine, run_id: uuid.UUID, las
         await anyio.sleep(poll_s)
 
 
-@router.get("/runs/{run_id}/events")
+class EventStream(StreamingResponse):
+    # The route's media type, so OpenAPI lists the stream as text/event-stream.
+    media_type = "text/event-stream"
+
+
+# The schema of each `data:` line, for the generated frontend types.
+# The frontend uses the RunEventOut component (FastAPI also writes "type": "string"
+# beside the $ref, because the media type is not JSON).
+SSE_RESPONSE = {200: {"model": RunEventOut,
+                      "description": "Server-Sent Events; each data line is a RunEventOut"}}
+
+
+@router.get("/runs/{run_id}/events", response_class=EventStream, responses=SSE_RESPONSE)
 def run_events(run_id: uuid.UUID, request: Request, engine: EngineDep, user_id: UserIdDep,
                last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None
-               ) -> StreamingResponse:
+               ) -> EventStream:
     after = 0
     if last_event_id is not None and last_event_id.strip():
         if not last_event_id.strip().isdigit():
@@ -107,9 +120,9 @@ def run_events(run_id: uuid.UUID, request: Request, engine: EngineDep, user_id: 
     with engine.connect() as conn:
         assert_run_visible(conn, run_id, user_id)
     state = request.app.state
-    return StreamingResponse(
+    return EventStream(
         stream_events(request, engine, run_id, after,
                       getattr(state, "sse_poll_s", DEFAULT_POLL_S),
                       getattr(state, "sse_keepalive_s", DEFAULT_KEEPALIVE_S)),
-        media_type="text/event-stream", headers=SSE_HEADERS,
+        headers=SSE_HEADERS,
     )

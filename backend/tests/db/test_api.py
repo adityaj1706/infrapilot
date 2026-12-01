@@ -62,6 +62,9 @@ def set_run(engine, run_id, **values):
         conn.execute(update(runs).where(runs.c.id == run_id).values(**values))
 
 
+CREATED = ("created", {"status": "QUEUED"})
+
+
 def run_row(engine, run_id):
     with engine.connect() as conn:
         return conn.execute(select(runs).where(runs.c.id == run_id)).one()
@@ -204,6 +207,22 @@ def test_same_key_returns_the_same_run(client, committed_engine):
         assert conn.scalar(select(func.count()).select_from(runs)) == 1
 
 
+def test_submit_writes_one_created_event_and_a_replay_adds_none(client, committed_engine):
+    pid = new_project(client)
+    run_id = submit(client, pid, key="k1").json()["run_id"]
+    assert [(e.type, e.payload) for e in event_types(committed_engine, run_id)] == [CREATED]
+    assert submit(client, pid, key="k1").json()["run_id"] == run_id
+    assert [(e.type, e.payload) for e in event_types(committed_engine, run_id)] == [CREATED]
+
+
+def test_refused_submits_write_no_event(client, committed_engine):
+    pid = new_project(client)
+    submit(client, pid)  # active
+    assert_error(submit(client, pid, prompt="another"), 409, "run_active")
+    with committed_engine.connect() as conn:
+        assert conn.scalar(select(func.count()).select_from(events)) == 1  # the first run's only
+
+
 def test_same_key_with_a_different_prompt_is_409(client):
     pid = new_project(client)
     run_id = submit(client, pid, prompt="a bucket", key="k1").json()["run_id"]
@@ -263,7 +282,7 @@ def test_cancel_unclaimed_queued_run_is_immediate(client, committed_engine):
     assert r.status_code == 202 and r.json() == {"status": "CANCELED", "cancel_requested": False}
     assert run_row(committed_engine, run_id).status == "CANCELED"
     assert [(e.type, e.payload) for e in event_types(committed_engine, run_id)] == [
-        ("status", {"from": "QUEUED", "to": "CANCELED"})]
+        CREATED, ("status", {"from": "QUEUED", "to": "CANCELED"})]
     assert Worker(committed_engine, parse=parse_stub, sandbox=FakeSandbox()).claim() is None
 
 
@@ -277,7 +296,7 @@ def test_cancel_working_run_sets_the_flag_once(client, committed_engine, status,
         assert r.status_code == 202 and r.json() == {"status": status, "cancel_requested": True}
     row = run_row(committed_engine, run_id)
     assert row.status == status and row.cancel_requested is True
-    assert [e.type for e in event_types(committed_engine, run_id)] == ["cancel_requested"]
+    assert [e.type for e in event_types(committed_engine, run_id)] == ["created", "cancel_requested"]
 
 
 def test_cancel_ready_run_is_immediate(client, committed_engine):
@@ -295,7 +314,7 @@ def test_cancel_publishing_or_terminal_is_409(client, committed_engine, status):
     assert err["details"] == {"status": status} and status in err["message"]
     row = run_row(committed_engine, run_id)
     assert row.status == status and row.cancel_requested is False
-    assert event_types(committed_engine, run_id) == []
+    assert [(e.type, e.payload) for e in event_types(committed_engine, run_id)] == [CREATED]
 
 
 def test_cancel_waits_for_a_claim_in_progress(client, committed_engine):
@@ -403,7 +422,8 @@ def test_sse_streams_a_live_run_in_order_until_ready(client, committed_engine):
     *body, end = evs
     assert end == {"event": "end", "data": {"status": "READY"}} and "id" not in end
     assert [(e["data"]["payload"]["from"], e["data"]["payload"]["to"]) if e["data"]["type"] == "status"
-            else (e["data"]["type"],) for e in body] == HAPPY_EVENTS
+            else (e["data"]["type"],) for e in body] == [("created",), *HAPPY_EVENTS]
+    assert body[0]["data"]["payload"] == {"status": "QUEUED"}  # every stream starts at QUEUED
     ids = [int(e["id"]) for e in body]
     assert ids == sorted(ids) and len(set(ids)) == len(ids)
     assert all(e["data"]["id"] == int(e["id"]) for e in body)
@@ -432,7 +452,8 @@ def test_sse_sends_more_than_one_batch(client, committed_engine):
                                       for n in range(events_module.BATCH + 5)])
     set_run(committed_engine, run_id, status="FAILED")
     _, evs = read_stream(client, run_id)
-    assert [e["data"]["payload"]["n"] for e in evs[:-1]] == list(range(events_module.BATCH + 5))
+    assert evs[0]["data"]["type"] == "created"
+    assert [e["data"]["payload"]["n"] for e in evs[1:-1]] == list(range(events_module.BATCH + 5))
 
 
 def test_sse_long_multiline_payload_is_one_event(client, committed_engine):
@@ -442,11 +463,11 @@ def test_sse_long_multiline_payload_is_one_event(client, committed_engine):
     set_run(committed_engine, run_id, status="READY")
     with client.stream("GET", f"/api/runs/{run_id}/events") as r:
         raw = r.read().decode()
-    first, end = raw.split("\n\n")[:2]
+    _created, first, end = raw.split("\n\n")[:3]
     assert first.count("\n") == 1  # exactly "id: ..." and "data: ..."
     evs = parse_sse(raw)
-    assert len(evs) == 2 and evs[0]["id"] == str(eid)
-    assert evs[0]["data"]["type"] == "tool_output" and evs[0]["data"]["payload"] == payload
+    assert len(evs) == 3 and evs[1]["id"] == str(eid)
+    assert evs[1]["data"]["type"] == "tool_output" and evs[1]["data"]["payload"] == payload
 
 
 def test_sse_keepalive_and_stops_polling_after_disconnect(committed_engine, monkeypatch):

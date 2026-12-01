@@ -7,6 +7,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.runs.states import RunStatus
+
 MAX_PROMPT_CHARS = 4000
 
 
@@ -46,7 +48,7 @@ class ProjectCreate(_Body):
 
 class RunSummary(BaseModel):
     id: uuid.UUID
-    status: str
+    status: RunStatus
     created_at: datetime
 
 
@@ -77,7 +79,7 @@ class RunCreate(_Body):
 
 class RunAccepted(BaseModel):
     run_id: uuid.UUID
-    status: str
+    status: RunStatus
 
 
 class AttemptSummary(BaseModel):
@@ -91,7 +93,7 @@ class AttemptSummary(BaseModel):
 class RunOut(BaseModel):
     id: uuid.UUID
     project_id: int
-    status: str
+    status: RunStatus
     prompt: str
     spec: dict[str, Any] | None
     explicit_paths: list[str]
@@ -118,5 +120,15 @@ class RunFiles(BaseModel):
 
 
 class CancelResult(BaseModel):
-    status: str
+    status: RunStatus
     cancel_requested: bool
+
+
+class RunEventOut(BaseModel):
+    """One SSE `data:` line of GET /runs/{id}/events. Not used to serialise the
+    stream; it documents the shape in the OpenAPI schema for the frontend types."""
+
+    id: int
+    type: str  # "created", "status", "parsed", "cancel_requested", "recovered"
+    payload: dict[str, Any]
+    created_at: datetime

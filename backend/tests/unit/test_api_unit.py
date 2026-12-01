@@ -12,6 +12,7 @@ from sqlalchemy.exc import OperationalError
 
 from app.api.events import format_event
 from app.api.main import create_app
+from app.runs.states import RunStatus
 
 PREFLIGHT = {
     "Origin": "http://localhost:5173",
@@ -25,16 +26,19 @@ def client() -> TestClient:
     return TestClient(create_app())
 
 
-def test_preflight_from_vite_origin_allows_idempotency_key():
-    r = client().options("/api/projects/1/runs", headers=PREFLIGHT)
+@pytest.mark.parametrize("origin", ["http://localhost:5173", "http://127.0.0.1:5173"])
+def test_preflight_from_vite_origin_allows_idempotency_key(origin):
+    r = client().options("/api/projects/1/runs", headers={**PREFLIGHT, "Origin": origin})
     assert r.status_code == 200
-    assert r.headers["access-control-allow-origin"] == "http://localhost:5173"
+    assert r.headers["access-control-allow-origin"] == origin
     allowed = {h.strip().lower() for h in r.headers["access-control-allow-headers"].split(",")}
     assert {"idempotency-key", "content-type"} <= allowed
 
 
-def test_preflight_from_another_origin_is_refused():
-    r = client().options("/api/projects/1/runs", headers={**PREFLIGHT, "Origin": "http://evil.example"})
+@pytest.mark.parametrize("origin", ["http://evil.example", "http://127.0.0.1:5174",
+                                    "https://localhost:5173"])
+def test_preflight_from_another_origin_is_refused(origin):
+    r = client().options("/api/projects/1/runs", headers={**PREFLIGHT, "Origin": origin})
     assert r.status_code == 400
     assert "access-control-allow-origin" not in r.headers
 
@@ -114,3 +118,18 @@ def test_error_after_the_stream_started_is_reraised_not_a_second_response():
         with TestClient(app).stream("GET", "/s") as r:
             assert r.status_code == 200
             r.read()
+
+
+def test_openapi_schema_carries_the_types_the_frontend_generates():
+    schema = create_app().openapi()
+    comps = schema["components"]["schemas"]
+    # Statuses are an enum, so a misspelt status fails the frontend typecheck.
+    assert set(comps["RunStatus"]["enum"]) == {s.value for s in RunStatus}
+    assert comps["RunOut"]["properties"]["status"] == {"$ref": "#/components/schemas/RunStatus"}
+    assert {"ErrorBody", "RunEventOut"} <= set(comps)
+    sse = schema["paths"]["/api/runs/{run_id}/events"]["get"]["responses"]["200"]["content"]
+    assert set(sse) == {"text/event-stream"}
+    assert sse["text/event-stream"]["schema"]["$ref"] == "#/components/schemas/RunEventOut"
+    submit = schema["paths"]["/api/projects/{project_id}/runs"]["post"]["responses"]
+    assert submit["4XX"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/ErrorBody"}

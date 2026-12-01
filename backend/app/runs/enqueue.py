@@ -11,17 +11,26 @@ from __future__ import annotations
 
 import argparse
 import sys
+import uuid
 
-from sqlalchemy import select
+from sqlalchemy import Connection, insert, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.seed import seed_demo_user
-from app.models.tables import Project, Run
+from app.models.tables import Project, Run, RunEvent
+from app.runs.states import RunStatus
 from app.spec.secrets import find_secret, secret_message
 
 DEMO_PROJECT_NAME = "demo"
 ONE_ACTIVE_INDEX = "uq_runs_one_active_per_project"
+
+
+def insert_created_event(conn: Connection | Session, run_id: uuid.UUID) -> None:
+    """The run's first event. Call it in the transaction that inserts the run,
+    so a run never exists without it and every event stream starts at QUEUED."""
+    conn.execute(insert(RunEvent.__table__).values(
+        run_id=run_id, type="created", payload={"status": RunStatus.QUEUED.value}))
 
 
 def enqueue(session: Session, prompt: str) -> Run:
@@ -36,6 +45,7 @@ def enqueue(session: Session, prompt: str) -> Run:
     run = Run(project_id=project.id, prompt=prompt)
     session.add(run)
     session.flush()
+    insert_created_event(session, run.id)
     return run
 
 

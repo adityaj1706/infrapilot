@@ -34,7 +34,7 @@ from app.api.schemas import (
     RunOut,
 )
 from app.models.tables import Artifact, RunAttempt, RunEvent
-from app.runs.enqueue import ONE_ACTIVE_INDEX
+from app.runs.enqueue import ONE_ACTIVE_INDEX, insert_created_event
 from app.runs.states import ACTIVE, TERMINAL, RunStatus, assert_transition
 from app.spec.secrets import find_secret, secret_message
 
@@ -61,6 +61,7 @@ def _insert_run(engine: Engine, project_id: int, prompt: str, key: str | None) -
             insert(runs).values(project_id=project_id, prompt=prompt, idempotency_key=key)
             .returning(runs.c.id, runs.c.status)
         ).one()
+        insert_created_event(conn, row.id)
     return RunAccepted(run_id=row.id, status=row.status)
 
 

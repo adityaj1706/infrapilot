@@ -17,6 +17,7 @@ from sqlalchemy.exc import OperationalError
 
 from app.integrations.llm import FakeLLMClient, LLMTransientError
 from app.models.tables import Artifact, Project, Run, RunAttempt, RunEvent, User
+from app.runs.enqueue import enqueue
 from app.runs.states import RunStatus as S
 from app.runs.steps import DEMO_SPEC, StepContext, generating, parse_stub, validating
 from app.runs.worker import Claimed, Worker
@@ -544,3 +545,10 @@ def test_recovery_cap_fails_the_run(committed_engine, state, max_recoveries):
     assert run.error["class"] == "too_many_recoveries" and run.error["state"] == state.value
     assert status_events(eng, run_id)[-1] == (state.value, "FAILED")
     assert w.claim() is None
+
+
+def test_enqueue_writes_the_created_event_with_the_run(session):
+    run = enqueue(session, "a private bucket for assets")
+    rows = session.execute(select(RunEvent.type, RunEvent.payload)
+                           .where(RunEvent.run_id == run.id)).all()
+    assert [(r.type, r.payload) for r in rows] == [("created", {"status": "QUEUED"})]

@@ -17,8 +17,10 @@ from sqlalchemy import Engine
 
 from app.api import errors, events, projects, runs
 from app.api.events import DEFAULT_KEEPALIVE_S, DEFAULT_POLL_S
+from app.api.schemas import ErrorBody
 
-VITE_DEV_ORIGIN = "http://localhost:5173"
+# The Vite dev server, by either host name (a browser treats them as different origins).
+VITE_DEV_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"]
 
 
 def create_app(engine: Engine | None = None, *, sse_poll_s: float = DEFAULT_POLL_S,
@@ -49,13 +51,14 @@ def create_app(engine: Engine | None = None, *, sse_poll_s: float = DEFAULT_POLL
     app.add_middleware(errors.CatchUnhandled)
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[VITE_DEV_ORIGIN],
+        allow_origins=VITE_DEV_ORIGINS,
         allow_methods=["GET", "POST"],
         allow_headers=["Content-Type", "Idempotency-Key", "Last-Event-ID"],
     )
     errors.install(app)
 
-    api = APIRouter(prefix="/api")
+    # Every route can answer with the error shape; listed so the generated types include it.
+    api = APIRouter(prefix="/api", responses={"4XX": {"model": ErrorBody}, "5XX": {"model": ErrorBody}})
     for module in (projects, runs, events):
         api.include_router(module.router)
     app.include_router(api)
