@@ -6,7 +6,6 @@ Real worker processes, real sandbox, this session's own test database.
 from __future__ import annotations
 
 import os
-import signal
 import subprocess
 import sys
 import time
@@ -40,7 +39,9 @@ def wait_for(predicate, timeout_s: float, what: str, logs: list[Path]):
 
 
 def start_worker(db_url, log: Path, *args: str) -> subprocess.Popen:
-    env = {**os.environ, "DATABASE_URL": db_url.render_as_string(hide_password=False)}
+    # The fake LLM returns DEMO_SPEC: no API key, no network, and a known spec to check.
+    env = {**os.environ, "DATABASE_URL": db_url.render_as_string(hide_password=False),
+           "LLM_PROVIDER": "fake"}
     return subprocess.Popen(  # noqa: S603 - fixed argv, test only
         [sys.executable, "-m", "app.runs.worker", *args],
         cwd=BACKEND, env=env, stdout=log.open("w"), stderr=subprocess.STDOUT,
@@ -68,7 +69,7 @@ def test_killed_worker_run_finishes_exactly_once(committed_engine, db_url, tmp_p
     try:
         # Kill while the sandbox container for this run exists: mid-VALIDATING.
         wait_for(lambda: status() == "VALIDATING" and run_containers(), 90, "VALIDATING", [log_a])
-        a.send_signal(signal.SIGKILL)
+        a.kill()
         a.wait(10)
         orphans = run_containers()
         assert orphans, "the killed worker's sandbox container should still exist"
@@ -81,7 +82,7 @@ def test_killed_worker_run_finishes_exactly_once(committed_engine, db_url, tmp_p
     finally:
         for p in (a, b):
             if p and p.poll() is None:
-                p.send_signal(signal.SIGKILL)
+                p.kill()
                 p.wait(10)
         # Remove only containers started for this test's run.
         for c in run_containers():
@@ -96,9 +97,17 @@ def test_killed_worker_run_finishes_exactly_once(committed_engine, db_url, tmp_p
         paths = c.scalars(select(Artifact.path).where(Artifact.run_id == run_id)).all()
         run = c.execute(select(Run).where(Run.id == run_id)).one()
 
-    seq = [(p["from"], p["to"]) if t == "status" else (t, p["status"]) for t, p in evs]
+    def describe(t: str, p: dict) -> tuple:
+        if t == "status":
+            return (p["from"], p["to"])
+        if t == "parsed":
+            return (t, p["buckets"])
+        return (t, p["status"])
+
+    seq = [describe(t, p) for t, p in evs]
     assert seq == [
-        ("QUEUED", "PARSING"), ("PARSING", "GENERATING"), ("GENERATING", "VALIDATING"),
+        ("QUEUED", "PARSING"), ("parsed", len(parse_stub("").buckets)),
+        ("PARSING", "GENERATING"), ("GENERATING", "VALIDATING"),
         ("recovered", "VALIDATING"),
         ("VALIDATING", "ESTIMATING"), ("ESTIMATING", "READY"),
     ]
