@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from types import SimpleNamespace
 
 import httpx2
@@ -9,6 +10,7 @@ import pytest
 from google import genai
 from google.genai import errors
 
+from app.core.logging import JsonFormatter
 from app.core.settings import Settings
 from app.integrations.llm import (
     FakeLLMClient,
@@ -17,8 +19,10 @@ from app.integrations.llm import (
     LLMPermanentError,
     LLMTransientError,
     make_client,
+    make_clients,
 )
 from app.runs.steps import DEMO_SPEC
+from app.spec.parser import LLMUnavailable, parse_prompt
 
 KEY = "test-key-not-real"
 
@@ -62,7 +66,7 @@ def test_request_shape_and_timeout_in_ms(monkeypatch):
     assert cfg.temperature == 0
 
 
-@pytest.mark.parametrize("code", [429, 500, 503, 504])
+@pytest.mark.parametrize("code", [408, 429, 500, 503, 504])
 def test_rate_limit_and_server_errors_are_transient(monkeypatch, code):
     client, _, _ = gemini(monkeypatch, errors.APIError(code, {"error": {"message": "busy"}}))
     with pytest.raises(LLMTransientError) as info:
@@ -85,10 +89,20 @@ def test_timeouts_and_connection_errors_are_transient(monkeypatch, exc):
     assert info.value.status == type(exc).__name__
 
 
-def test_unrelated_exception_is_not_swallowed(monkeypatch):
-    client, _, _ = gemini(monkeypatch, KeyError("bug"))
-    with pytest.raises(KeyError):
+@pytest.mark.parametrize("exc", [KeyError("MARKER-1"), RuntimeError("MARKER-1"), ValueError("MARKER-1")])
+def test_unexpected_exception_becomes_transient_with_type_name_only(monkeypatch, exc):
+    client, _, _ = gemini(monkeypatch, exc)
+    with pytest.raises(LLMTransientError) as info:
         client.generate_json("s", "u", {})
+    assert info.value.status == type(exc).__name__
+    assert "MARKER-1" not in str(info.value) and info.value.__cause__ is None
+
+
+@pytest.mark.parametrize("asked, sent_ms", [(None, 12500), (5.0, 5000), (100.0, 12500), (0.0001, 1)])
+def test_per_call_timeout_is_capped_by_the_parser_budget(monkeypatch, asked, sent_ms):
+    client, models, _ = gemini(monkeypatch, "{}")
+    client.generate_json("s", "u", {}, timeout_s=asked)
+    assert models.calls[0]["config"].http_options.timeout == sent_ms
 
 
 def test_error_does_not_chain_the_sdk_exception(monkeypatch):
@@ -107,6 +121,38 @@ def settings(**kw) -> Settings:
 def test_gemini_without_key_is_a_config_error(key):
     with pytest.raises(LLMConfigError, match="LLM_API_KEY"):
         make_client(settings(llm_provider="gemini", llm_api_key=key))
+
+
+@pytest.mark.parametrize("fallback, expected", [(None, None), ("", None), ("  ", None),
+                                                ("gemini-other", "gemini-other")])
+def test_fallback_client_only_when_configured(monkeypatch, fallback, expected):
+    monkeypatch.setattr(genai, "Client", lambda **kw: SimpleNamespace(models=None))
+    primary, fb = make_clients(settings(llm_provider="gemini", llm_api_key=KEY,
+                                        llm_fallback_model=fallback))
+    assert primary._model == "gemini-3.5-flash-lite"
+    assert (fb._model if fb else None) == expected
+
+
+def test_provider_error_text_never_reaches_logs_or_the_run_error(monkeypatch, caplog):
+    marker = "PROVIDER-ECHO-of-the-user-prompt"
+    script = [errors.APIError(503, {"error": {"message": marker}}),
+              httpx2.ReadTimeout(marker), RuntimeError(marker)]
+    client, models, _ = gemini(monkeypatch, None)
+
+    def generate_content(**kw):
+        raise script.pop(0)
+
+    models.generate_content = generate_content
+    with caplog.at_level(logging.DEBUG), pytest.raises(LLMUnavailable) as info:
+        parse_prompt("a bucket", client, sleep=lambda s: None)
+    formatted = "\n".join(JsonFormatter().format(r) for r in caplog.records)
+    assert "status=503" in formatted and "ReadTimeout" in formatted  # type and status are logged
+    assert marker not in caplog.text and marker not in formatted
+    assert marker not in str(info.value)
+    # Only the type name and status are logged, never an exception object or a traceback.
+    parser_records = [r for r in caplog.records if r.name == "app.spec.parser"]
+    assert parser_records and all(r.exc_info is None for r in parser_records)
+    assert not any(isinstance(arg, BaseException) for r in parser_records for arg in (r.args or ()))
 
 
 def test_gemini_with_key_builds_gemini_client(monkeypatch):

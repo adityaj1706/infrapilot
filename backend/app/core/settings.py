@@ -28,7 +28,10 @@ class Settings(BaseSettings):
     llm_provider: Literal["gemini", "fake"] = "gemini"
     llm_api_key: SecretStr | None = None
     llm_model: str = "gemini-3.5-flash-lite"
-    llm_timeout_s: float = 30.0
+    llm_timeout_s: float = 30.0  # one HTTP call
+    llm_deadline_s: float = 60.0  # the whole parse: retries, backoff, re-ask, fallback
+    # Tried once when the primary model's retries end in transient errors. Unset = none.
+    llm_fallback_model: str | None = None
 
 
 @lru_cache

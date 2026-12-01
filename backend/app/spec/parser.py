@@ -6,14 +6,21 @@ Flow: build the system prompt (components, rules, worked examples) and a
 user message holding the prompt as delimited data; ask for JSON matching
 InfraSpec's schema; validate with Pydantic. Invalid output gets ONE re-ask
 carrying the validation errors; a second failure raises LLMInvalidOutput.
-Each ask retries transient errors (429, 5xx, timeouts) twice with backoff;
-running out raises LLMUnavailable.
+Each ask retries transient errors (408, 429, 5xx, timeouts) twice with
+backoff, then tries the fallback client once if there is one; running out
+raises LLMUnavailable.
+
+One deadline covers the whole parse (every call, backoff, the re-ask and the
+fallback). Each call's timeout is capped by the time left; when none is left
+the parse raises LLMUnavailable. The parser never edits the model's values:
+it validates them or asks again.
 
 The schema is sent as Pydantic generates it. Gemini accepted it unchanged
 (gemini-3.5-flash-lite, 2026-12-01); whatever the provider does not enforce,
 Pydantic does here.
 
-Never logged: the prompt, the model output, the key.
+Never logged: the prompt, the model output, the key, or a provider's error
+message (only the exception type and status code).
 """
 from __future__ import annotations
 
@@ -33,6 +40,7 @@ log = logging.getLogger("app.spec.parser")
 
 MAX_ATTEMPTS_PER_ASK = 3  # the first call plus two retries
 BACKOFF_S = (1.0, 2.0)  # before retry 1 and retry 2, plus up to 0.5 s jitter
+DEFAULT_DEADLINE_S = 60.0
 MAX_ERRORS_SHOWN = 10
 MAX_ECHOED_OUTPUT = 4000
 
@@ -73,14 +81,19 @@ single hyphens, 2-31 characters, starting with a letter.
 2. Leave a field out (or use its default) unless the request states it. Every \
 value you choose that the request did not state, including the project name \
 and the region, gets one short line in "assumptions".
-3. "explicit" lists a JSON pointer for every field whose value the request \
-states, e.g. "/region", "/databases/0/multi_az", "/buckets/1/name". Point at \
+3. Honour every value the request states, exactly, even when it is less secure \
+than the default: encryption off, a public bucket, no deletion protection, no \
+backups. Never "improve" the request; security checks run later and the user \
+decides.
+4. "explicit" lists a JSON pointer for every field whose value the request \
+states, e.g. "/region", "/databases/0/multi_az", "/buckets/1/name". Naming an \
+engine ("Postgres", "PostgreSQL") states "/databases/N/engine". Point at \
 single fields, never at a whole component or list.
-4. Anything the request asks for that is not a supported component or setting \
+5. Anything the request asks for that is not a supported component or setting \
 (another cloud, another database engine, caches, queues, CDNs, Kubernetes, \
 functions, DNS, ...) goes into "unsupported" as {"request", "reason"}. Never \
 substitute a supported component for an unsupported one.
-5. If nothing in the request maps to a supported component, return a spec \
+6. If nothing in the request maps to a supported component, return a spec \
 with no services, databases or buckets, the gaps in "unsupported", and a \
 project name derived from the request.
 
@@ -175,31 +188,77 @@ def _validate(output: str) -> InfraSpec:
     return InfraSpec.model_validate(data)
 
 
-def _ask(client: LLMClient, user: str, sleep: Callable[[float], None]) -> str:
+class _Budget:
+    def __init__(self, deadline_s: float, clock: Callable[[], float]):
+        self.deadline_s, self.clock = deadline_s, clock
+        self.ends_at = clock() + deadline_s
+
+    def remaining(self) -> float:
+        return self.ends_at - self.clock()
+
+    def exceeded(self, last: LLMTransientError | None) -> LLMUnavailable:
+        tail = f" (last: {last.status})" if last is not None else ""
+        return LLMUnavailable(f"LLM call deadline of {self.deadline_s:g} s exceeded{tail}")
+
+
+def _log_failure(which: str, attempt: int, exc: LLMTransientError | LLMPermanentError) -> None:
+    # Type and status only: never the exception object or a provider message.
+    log.warning("llm %s call %d failed: %s status=%s", which, attempt, type(exc).__name__, exc.status)
+
+
+def _ask(client: LLMClient, fallback: LLMClient | None, user: str, budget: _Budget,
+         sleep: Callable[[float], None]) -> str:
     last: LLMTransientError | None = None
     for attempt in range(1, MAX_ATTEMPTS_PER_ASK + 1):
+        if (left := budget.remaining()) <= 0:
+            raise budget.exceeded(last)
         try:
-            return client.generate_json(SYSTEM_PROMPT, user, SCHEMA)
+            return client.generate_json(SYSTEM_PROMPT, user, SCHEMA, timeout_s=left)
         except LLMPermanentError as exc:
+            _log_failure("primary", attempt, exc)
             raise LLMUnavailable(f"LLM refused the request (status {exc.status})") from None
         except LLMTransientError as exc:
             last = exc
-            log.warning("llm call %d/%d failed: %s", attempt, MAX_ATTEMPTS_PER_ASK, exc.status)
-            if attempt < MAX_ATTEMPTS_PER_ASK:
-                sleep(BACKOFF_S[attempt - 1] + random.uniform(0, 0.5))  # noqa: S311 (jitter, not crypto)
+            _log_failure("primary", attempt, exc)
+        if attempt < MAX_ATTEMPTS_PER_ASK:
+            delay = BACKOFF_S[attempt - 1] + random.uniform(0, 0.5)  # noqa: S311 (jitter, not crypto)
+            if delay >= budget.remaining():
+                break  # no time for another primary call; the fallback may still fit
+            sleep(delay)
+
+    if fallback is not None:
+        if (left := budget.remaining()) <= 0:
+            raise budget.exceeded(last)
+        try:
+            return fallback.generate_json(SYSTEM_PROMPT, user, SCHEMA, timeout_s=left)
+        except (LLMTransientError, LLMPermanentError) as exc:
+            _log_failure("fallback", 1, exc)
+            raise LLMUnavailable(f"LLM unavailable: primary failed (last: {last.status if last else '?'}), "
+                                 f"fallback failed (status {exc.status})") from None
+    if budget.remaining() <= 0:
+        raise budget.exceeded(last)
     assert last is not None
     raise LLMUnavailable(f"LLM unavailable after {MAX_ATTEMPTS_PER_ASK} attempts (last: {last.status})")
 
 
-def parse_prompt(prompt: str, client: LLMClient, *, sleep: Callable[[float], None] = time.sleep) -> InfraSpec:
-    output = _ask(client, wrap_prompt(prompt), sleep)
+def parse_prompt(
+    prompt: str,
+    client: LLMClient,
+    *,
+    fallback: LLMClient | None = None,
+    deadline_s: float = DEFAULT_DEADLINE_S,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> InfraSpec:
+    budget = _Budget(deadline_s, clock)
+    output = _ask(client, fallback, wrap_prompt(prompt), budget, sleep)
     try:
         return _validate(output)
     except (ValidationError, ValueError) as exc:
         problems = _problems(exc)
     log.info("llm output invalid (%d problems); asking again", len(problems))
 
-    output = _ask(client, _reask_message(prompt, output, problems), sleep)
+    output = _ask(client, fallback, _reask_message(prompt, output, problems), budget, sleep)
     try:
         return _validate(output)
     except (ValidationError, ValueError) as exc:

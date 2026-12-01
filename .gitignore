@@ -11,3 +11,4 @@ dist/
 *.tfstate*
 *:Zone.Identifier
 out/
+backend/evals/results/

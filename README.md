@@ -68,7 +68,9 @@ The worker's PARSING step turns the prompt into an `InfraSpec` with Gemini
 (`gemini-3.5-flash-lite` by default, set with `LLM_MODEL`). Put a free key from
 Google AI Studio in `.env` as `LLM_API_KEY`. With `LLM_PROVIDER=gemini` and no
 key, the worker refuses to start. `LLM_PROVIDER=fake` needs no key and parses
-every prompt to a fixed demo spec.
+every prompt to a fixed demo spec. A whole parse gets one time budget (`LLM_DEADLINE_S`,
+default 60 s), and `LLM_FALLBACK_MODEL` (optional) is tried once if the main
+model keeps failing.
 
 ```
 make db migrate seed
@@ -83,13 +85,21 @@ cd backend && .venv/bin/python -m app.runs.worker &
 - Anything else (other clouds, caches, queues, Kubernetes, ...) is listed as
   unsupported. If nothing in the prompt is supported, the run ends REJECTED
   with the reasons.
-- `make eval` scores the parser on 10 prompts with the real API (results in
+- `make eval` scores the parser on 12 prompts with the real API (results in
   `backend/evals/README.md`). `make test-llm` runs one live test. Neither
   runs in CI, and `make test` needs no key.
 
 **Privacy:** on the free Gemini tier, Google may use requests to improve its
 products. Prompts are sent to Google as written, so never put secrets,
-credentials or confidential details in a prompt.
+credentials or confidential details in a prompt. As a safety net, the API and `enqueue` refuse a prompt
+that contains an obvious secret (an AWS access key ID, a private key block, a
+GitHub token, or `password=`/`secret:` followed by a value), with 422
+`possible_secret`. The check is deliberately narrow: it is not a scanner.
+
+**Known parser gap:** the model sometimes replaces a value you stated that is
+less secure than the default (encryption off, versioning off, 0 backup days)
+with the default. Check the parsed spec before approving
+(`backend/evals/README.md`).
 
 ## What this does not do
 

@@ -36,6 +36,7 @@ from app.api.schemas import (
 from app.models.tables import Artifact, RunAttempt, RunEvent
 from app.runs.enqueue import ONE_ACTIVE_INDEX
 from app.runs.states import ACTIVE, TERMINAL, RunStatus, assert_transition
+from app.spec.secrets import find_secret, secret_message
 
 S = RunStatus
 attempts, artifacts, events = RunAttempt.__table__, Artifact.__table__, RunEvent.__table__
@@ -98,6 +99,9 @@ def submit_run(project_id: int, body: RunCreate, engine: EngineDep, user_id: Use
                idempotency_key: IdempotencyKey = None) -> RunAccepted:
     with engine.connect() as conn:
         owned_project(conn, project_id, user_id)
+    # Before the run is stored: the prompt is later sent to an external LLM.
+    if (kind := find_secret(body.prompt)) is not None:
+        raise ApiError(422, "possible_secret", secret_message(kind), kind=kind)
     for _ in range(SUBMIT_TRIES):
         try:
             return _insert_run(engine, project_id, body.prompt, idempotency_key)

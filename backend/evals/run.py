@@ -8,36 +8,41 @@ and optionally the exact set of explicit pointers. A case scores
 passed/total checks; the overall score sums all cases.
 
 Free tier: calls are spaced CALL_SPACING_S apart and capped at MAX_CALLS for
-the whole run (re-asks and retries count). Cases left when the cap is hit are
-reported as not run. Never run in CI.
+the whole run (re-asks, retries and fallback calls count). A case that needs a
+call past the cap fails as LLMUnavailable. Never run in CI.
+
+Each run's per-case results (with the parsed spec) and overall score are saved to
+evals/results/<UTC timestamp>.json (git-ignored).
 """
 from __future__ import annotations
 
 import json
 import sys
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from app.core.settings import get_settings
-from app.integrations.llm import LLMClient, LLMConfigError, LLMPermanentError, make_client
+from app.integrations.llm import LLMClient, LLMConfigError, LLMPermanentError, make_clients
 from app.spec.models import resolve_pointer
 from app.spec.parser import ParseError, parse_prompt
 
 CASES = Path(__file__).with_name("cases.json")
+RESULTS = Path(__file__).with_name("results")
 MAX_CALLS = 20
 CALL_SPACING_S = 5.0
 
 
-class CappedClient:
-    """Spaces calls out and refuses any call past the cap."""
+class CallBudget:
+    """Shared by the primary and fallback clients: spacing and one cap for the run."""
 
-    def __init__(self, inner: LLMClient, cap: int, spacing_s: float):
-        self.inner, self.cap, self.spacing_s = inner, cap, spacing_s
+    def __init__(self, cap: int, spacing_s: float):
+        self.cap, self.spacing_s = cap, spacing_s
         self.calls = 0
         self._last = 0.0
 
-    def generate_json(self, system: str, user: str, schema: dict[str, Any]) -> str:
+    def take(self) -> None:
         if self.calls >= self.cap:
             raise LLMPermanentError("eval call cap reached")
         wait = self._last + self.spacing_s - time.monotonic()
@@ -45,7 +50,16 @@ class CappedClient:
             time.sleep(wait)
         self.calls += 1
         self._last = time.monotonic()
-        return self.inner.generate_json(system, user, schema)
+
+
+class CappedClient:
+    def __init__(self, inner: LLMClient, budget: CallBudget):
+        self.inner, self.budget = inner, budget
+
+    def generate_json(self, system: str, user: str, schema: dict[str, Any], *,
+                      timeout_s: float | None = None) -> str:
+        self.budget.take()
+        return self.inner.generate_json(system, user, schema, timeout_s=timeout_s)
 
 
 def _get(data: dict[str, Any], pointer: str) -> Any:
@@ -82,38 +96,62 @@ def main() -> int:
     if settings.llm_provider != "gemini":
         print("make eval needs LLM_PROVIDER=gemini (the fake would score nothing real)")
         return 2
+    budget = CallBudget(MAX_CALLS, CALL_SPACING_S)
     try:
-        client = CappedClient(make_client(settings), MAX_CALLS, CALL_SPACING_S)
+        primary, fallback = make_clients(settings)
     except LLMConfigError as exc:
         print(f"cannot run evals: {exc}")
         return 2
+    client = CappedClient(primary, budget)
+    fallback_client = CappedClient(fallback, budget) if fallback else None
     cases = json.loads(CASES.read_text())
-    print(f"model {settings.llm_model}, {len(cases)} cases, cap {MAX_CALLS} calls\n")
+    started = datetime.now(UTC)
+    print(f"model {settings.llm_model}, fallback {settings.llm_fallback_model or 'none'}, "
+          f"{len(cases)} cases, cap {MAX_CALLS} calls\n")
 
+    results: list[dict[str, Any]] = []
     total_pass = total = full = 0
     for case in cases:
-        before = client.calls
+        before = budget.calls
         try:
-            spec = parse_prompt(case["prompt"], client)
+            spec = parse_prompt(case["prompt"], client, fallback=fallback_client,
+                                deadline_s=settings.llm_deadline_s)
         except ParseError as exc:
             n = 1 + len(case["expect"].get("counts", {})) + len(case["expect"].get("fields", {})) \
                 + ("unsupported" in case["expect"]) + ("explicit" in case["expect"])
             total += n
-            print(f"FAIL {case['id']:<24} 0/{n}  ({type(exc).__name__}: {exc})")
+            error = f"{type(exc).__name__}: {exc}"
+            print(f"FAIL {case['id']:<24} 0/{n}  ({error})")
+            results.append({"id": case["id"], "passed": 0, "total": n, "calls": budget.calls - before,
+                            "error": error, "failures": []})
             continue
-        checks = score(case["expect"], spec.model_dump(mode="json"))
+        data = spec.model_dump(mode="json")
+        checks = score(case["expect"], data)
         passed = sum(ok for _, ok, _ in checks)
         total_pass, total = total_pass + passed, total + len(checks)
         full += passed == len(checks)
         mark = "ok  " if passed == len(checks) else "FAIL"
-        print(f"{mark} {case['id']:<24} {passed}/{len(checks)}  ({client.calls - before} call(s))")
-        for name, ok, detail in checks:
-            if not ok:
-                print(f"       {name}: {detail}")
+        print(f"{mark} {case['id']:<24} {passed}/{len(checks)}  ({budget.calls - before} call(s))")
+        failures = [{"check": name, "detail": detail} for name, ok, detail in checks if not ok]
+        for f in failures:
+            print(f"       {f['check']}: {f['detail']}")
+        results.append({"id": case["id"], "passed": passed, "total": len(checks),
+                        "calls": budget.calls - before, "error": None, "failures": failures,
+                        "spec": data})
 
     pct = 100 * total_pass / total if total else 0.0
     print(f"\noverall {total_pass}/{total} checks ({pct:.0f}%), {full}/{len(cases)} cases fully correct, "
-          f"{client.calls} API calls")
+          f"{budget.calls} API calls")
+    RESULTS.mkdir(exist_ok=True)
+    path = RESULTS / f"{started.strftime('%Y%m%dT%H%M%SZ')}.json"
+    path.write_text(json.dumps({
+        "started": started.isoformat(timespec="seconds"), "model": settings.llm_model,
+        "fallback_model": settings.llm_fallback_model, "calls": budget.calls,
+        "overall": {"passed": total_pass, "total": total, "percent": round(pct, 1),
+                    "cases_fully_correct": full, "cases": len(cases)},
+        "cases": results,
+    }, indent=2) + "\n")
+    print(f"saved {path.relative_to(Path.cwd()) if path.is_relative_to(Path.cwd()) else path}")
     return 0
 
 

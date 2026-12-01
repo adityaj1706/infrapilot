@@ -246,3 +246,150 @@ def test_step_partial_unsupported_continues_and_keeps_the_list():
     event = next(p for p in conn.stmts if p.get("type") == "parsed")
     assert event["payload"] == {"services": 0, "databases": 0, "buckets": 1, "assumptions": 1,
                                 "unsupported": 1}
+
+
+# --- stated values are kept, even insecure ones ------------------------------------------------
+
+INSECURE = {
+    "name": "files", "network": {"nat_gateway": "none"},
+    "buckets": [{"name": "drop", "public_read": True, "encryption": False, "versioning": False}],
+    "databases": [{"name": "main", "deletion_protection": False, "backup_days": 0}],
+    "explicit": ["/buckets/0/public_read", "/buckets/0/encryption", "/buckets/0/versioning",
+                 "/databases/0/deletion_protection", "/databases/0/backup_days"],
+}
+
+
+def test_stated_insecure_values_pass_through_unchanged():
+    spec, client, _ = run([out(INSECURE)])
+    assert len(client.calls) == 1  # accepted as is: no re-ask
+    assert spec == InfraSpec.model_validate(INSECURE)  # the parser rewrote nothing
+    b, d = spec.buckets[0], spec.databases[0]
+    assert (b.public_read, b.encryption, b.versioning) == (True, False, False)
+    assert (d.deletion_protection, d.backup_days) == (False, 0)
+    assert spec.explicit == INSECURE["explicit"]
+
+
+def test_system_prompt_requires_honouring_stated_values():
+    assert "Honour every value the request states, exactly" in SYSTEM_PROMPT
+    assert 'Naming an engine ("Postgres", "PostgreSQL") states "/databases/N/engine"' in SYSTEM_PROMPT
+
+
+# --- overall deadline (fake clock) -----------------------------------------------------------------
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self) -> float:
+        return self.t
+
+    def sleep(self, s: float) -> None:
+        self.t += s
+
+    def takes(self, seconds: float, result: str | Exception):
+        """A scripted call that lasts `seconds`, then returns or raises `result`."""
+        def call():
+            self.t += seconds
+            if isinstance(result, Exception):
+                raise result
+            return result
+        return call
+
+
+def parse_with(clock, script, fallback=None, deadline_s=60.0):
+    client = FakeLLMClient(script)
+    return client, lambda: parse_prompt("x", client, fallback=fallback, deadline_s=deadline_s,
+                                        sleep=clock.sleep, clock=clock)
+
+
+def test_slow_failing_calls_hit_the_deadline():
+    clock = Clock()
+    client, go = parse_with(clock, [clock.takes(25, LLMTransientError(503))] * 3)
+    with pytest.raises(LLMUnavailable, match=r"deadline of 60 s exceeded \(last: 503\)"):
+        go()
+    # Each call's timeout is the time left, so the budget shrinks call by call.
+    timeouts = [c["timeout_s"] for c in client.calls]
+    assert timeouts[0] == 60 and all(a > b for a, b in zip(timeouts, timeouts[1:], strict=False))
+    assert clock.t <= 60 + 25  # at most one call can overrun, by its own timeout
+
+
+def test_no_time_left_for_the_reask():
+    clock = Clock()
+    client, go = parse_with(clock, [clock.takes(61, out(BAD_NAME)), out(BUCKET)])
+    with pytest.raises(LLMUnavailable, match="deadline"):
+        go()
+    assert len(client.calls) == 1
+
+
+def test_backoff_longer_than_the_time_left_is_not_slept():
+    clock = Clock()
+    client, go = parse_with(clock, [clock.takes(9.5, LLMTransientError(429)), out(BUCKET)], deadline_s=10)
+    with pytest.raises(LLMUnavailable):
+        go()
+    assert len(client.calls) == 1 and clock.t == 9.5  # did not sleep past the deadline
+
+
+def test_deadline_is_configurable_and_success_inside_it_is_kept():
+    clock = Clock()
+    _, go = parse_with(clock, [clock.takes(4, LLMTransientError(500)), clock.takes(4, out(BUCKET))],
+                       deadline_s=15)
+    assert go().name == "shop"
+
+
+def test_step_deadline_is_llm_unavailable():
+    clock = Clock()
+    client = FakeLLMClient([clock.takes(61, LLMTransientError(504))])
+    ctx = StepContext(parse=lambda p: parse_prompt(p, client, sleep=clock.sleep, clock=clock),
+                      sandbox=None, sandbox_timeout_s=1)
+    o = parsing(ctx, None, view())
+    assert o.next_status == S.FAILED and o.error["class"] == "llm_unavailable"
+    assert "deadline" in o.error["message"]
+
+
+# --- fallback model --------------------------------------------------------------------------------
+
+def test_fallback_used_after_primary_transient_failures():
+    primary = FakeLLMClient([LLMTransientError(503)] * 3)
+    fallback = FakeLLMClient([out(BUCKET)])
+    spec = parse_prompt("x", primary, fallback=fallback, sleep=lambda s: None)
+    assert spec.name == "shop"
+    assert len(primary.calls) == 3 and len(fallback.calls) == 1
+
+
+def test_fallback_unset_fails_after_primary_retries():
+    primary = FakeLLMClient([LLMTransientError(503)] * 3)
+    with pytest.raises(LLMUnavailable, match="after 3 attempts"):
+        parse_prompt("x", primary, fallback=None, sleep=lambda s: None)
+
+
+def test_fallback_also_failing_is_llm_unavailable():
+    primary = FakeLLMClient([LLMTransientError(503)] * 3)
+    fallback = FakeLLMClient([LLMTransientError(429)])
+    with pytest.raises(LLMUnavailable, match=r"fallback failed \(status 429\)"):
+        parse_prompt("x", primary, fallback=fallback, sleep=lambda s: None)
+    assert len(fallback.calls) == 1  # tried once, not retried
+
+
+def test_fallback_not_used_for_a_permanent_error():
+    primary = FakeLLMClient([LLMPermanentError(401)])
+    fallback = FakeLLMClient([out(BUCKET)])
+    with pytest.raises(LLMUnavailable, match="status 401"):
+        parse_prompt("x", primary, fallback=fallback, sleep=lambda s: None)
+    assert fallback.calls == []
+
+
+def test_fallback_respects_the_deadline():
+    clock = Clock()
+    primary = FakeLLMClient([clock.takes(30, LLMTransientError(503))] * 3)
+    fallback = FakeLLMClient([out(BUCKET)])
+    with pytest.raises(LLMUnavailable, match="deadline"):
+        parse_prompt("x", primary, fallback=fallback, sleep=clock.sleep, clock=clock)
+    assert fallback.calls == []  # 2 calls + backoff used the whole 60 s
+
+
+def test_fallback_gets_the_remaining_budget_as_timeout():
+    clock = Clock()
+    primary = FakeLLMClient([clock.takes(5, LLMTransientError(503))] * 3)
+    fallback = FakeLLMClient([out(BUCKET)])
+    parse_prompt("x", primary, fallback=fallback, sleep=clock.sleep, clock=clock)
+    assert 0 < fallback.calls[0]["timeout_s"] == pytest.approx(60 - clock.t)

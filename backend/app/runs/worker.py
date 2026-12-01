@@ -34,7 +34,7 @@ from sqlalchemy import Connection, Engine, func, insert, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.settings import Settings, get_settings
-from app.integrations.llm import LLMConfigError, make_client
+from app.integrations.llm import LLMConfigError, make_clients
 from app.models.tables import Run, RunEvent
 from app.runs.states import RunStatus, assert_transition
 from app.runs.steps import (
@@ -332,8 +332,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def make_parse(settings: Settings) -> ParseFn:
     """The real parser bound to the configured client. Raises LLMConfigError."""
-    client = make_client(settings)
-    return functools.partial(parse_prompt, client=client)
+    client, fallback = make_clients(settings)
+    return functools.partial(parse_prompt, client=client, fallback=fallback,
+                             deadline_s=settings.llm_deadline_s)
 
 
 def main(argv: list[str] | None = None) -> int:

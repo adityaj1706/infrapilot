@@ -512,3 +512,16 @@ def test_key_lookup_wins_even_if_the_active_index_is_reported(client, committed_
         replay = runs_module._explain_conflict(conn, pid, "a private bucket", "k",
                                                runs_module.ONE_ACTIVE_INDEX)
     assert str(replay.run_id) == run_id
+
+
+def test_prompt_with_a_secret_is_refused_before_it_is_stored(client, committed_engine):
+    pid = new_project(client)
+    key_id = "AKIA" + "IOSFODNN7EXAMPL" + "E"  # built at runtime: no key-shaped literal in git
+    r = submit(client, pid, prompt=f"a private bucket; use {key_id}", key="k-secret")
+    assert_error(r, 422, "possible_secret")
+    assert "AWS access key ID" in r.json()["error"]["message"]
+    assert key_id not in r.text  # never echoed
+    with committed_engine.connect() as conn:
+        assert conn.scalar(select(func.count()).select_from(runs)) == 0
+    # A normal prompt that mentions passwords is accepted.
+    assert submit(client, pid, prompt="a postgres db with a strict password policy").status_code == 202
