@@ -83,10 +83,11 @@ Blueprint: sections 5, 6, 14.
 
 ### Task 11: Finding normalisers and the findings endpoint
 - `app/findings/normalise.py`: Checkov JSON and `terraform validate -json`
-  / `fmt` results to `Finding`. Checkov must emit JSON: change its argv in
-  `sandbox/runner.py` (still a fixed list; say why in the PR).
-- `app/findings/rules.py`: the classification table (check_id to class) and
-  a documented baseline file for `accepted_baseline` skips.
+  / `fmt` results to `Finding`. (The sandbox already runs Checkov with
+  `--output json`; its argv does not change.)
+- `app/findings/rules.py`: the classification table (check_id to class and
+  severity, since offline Checkov reports none), with a reason per entry;
+  the `accepted_baseline` reasons are the documented baseline.
 - VALIDATING stores the findings on the attempt (`run_attempts.findings`).
   A template error (`validate`/`fmt` failure) stays `internal`: FAILED.
 - `GET /runs/{id}/findings` with optional `?attempt=`, owner-scoped (404).

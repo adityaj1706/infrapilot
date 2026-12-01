@@ -91,7 +91,7 @@ Tested: `app/spec`, `app/runs/states.py`, `app/findings/models.py`,
 `make test-integration`, not run in CI).
 Sandbox known gap: writable root filesystem and no total disk quota (P1).
 API (`make api`, `app/api/`): projects, submit (Idempotency-Key), run status,
-files, cancel, SSE events (`event: end` closes the stream at READY or a
+files, findings, cancel, SSE events (`event: end` closes the stream at READY or a
 terminal state). Demo user only; 503 `demo_user_missing` until `make seed`.
 No approve endpoint yet (publish task). Every new run starts with a
 `created` event (API submit and enqueue, same transaction).
@@ -102,7 +102,10 @@ Worker (`python -m app.runs.worker`, `python -m app.runs.enqueue --prompt`):
 PARSING calls the LLM (`app/spec/parser.py`, `app/integrations/llm.py`; Gemini,
 or `LLM_PROVIDER=fake` for the fixed `DEMO_SPEC`); unsupported-only prompts end
 REJECTED. Specs with services fail in GENERATING (no service template yet).
-ESTIMATING is a STUB that records cost as unavailable. No repair loop.
+VALIDATING stores classified findings on the attempt (`app/findings/normalise.py`,
+`rules.py`: every check firing on the templates has a rule; an unknown check is
+`llm_fix`; an unreadable report fails the run). Findings do not change the
+status yet. ESTIMATING is a STUB that records cost as unavailable. No repair loop.
 Sandbox containers carry `infrapilot.sandbox=1` and `infrapilot.run_id` labels;
 nothing removes orphaned containers yet (future: remove only containers whose
 run is finished or stale in the database).

@@ -7,6 +7,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.findings.models import Finding
 from app.runs.states import RunStatus
 
 MAX_PROMPT_CHARS = 4000
@@ -117,6 +118,11 @@ class FileOut(BaseModel):
 class RunFiles(BaseModel):
     attempt: int | None  # null when the run has produced no files yet
     files: list[FileOut]
+
+
+class RunFindings(BaseModel):
+    attempt: int | None  # null when the run has no attempt yet
+    findings: list[Finding]
 
 
 class CancelResult(BaseModel):
