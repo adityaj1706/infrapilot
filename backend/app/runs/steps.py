@@ -22,12 +22,14 @@ from sqlalchemy import Connection, Engine, delete, func, select, update
 from sqlalchemy import insert as plain_insert
 from sqlalchemy.dialects.postgresql import insert
 
+from app.findings.models import Finding
 from app.findings.normalise import NormaliseError, findings_from_result
+from app.findings.repair import auto_fixable, next_after_repair, plan_repair
 from app.models.tables import Artifact, Run, RunAttempt, RunEvent
-from app.runs.states import RunStatus
+from app.runs.states import MAX_REPAIR_ATTEMPTS, RunStatus
 from app.sandbox import outcome as sandbox_outcome
 from app.sandbox.runner import SandboxError, SandboxResult
-from app.spec.models import InfraSpec
+from app.spec.models import InfraSpec, resolve_pointer
 from app.spec.parser import LLMInvalidOutput, LLMUnavailable
 from app.spec.secrets import find_secret, secret_message
 from app.terraform.renderer import render
@@ -38,8 +40,6 @@ events = RunEvent.__table__
 attempts = RunAttempt.__table__
 artifacts = Artifact.__table__
 
-# Attempt 1 only: there is no repair loop yet.
-FIRST_ATTEMPT = 1
 MAX_ERROR_MESSAGE = 2000
 
 ParseFn = Callable[[str], InfraSpec]
@@ -138,10 +138,15 @@ def generating(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
     if spec.services:  # no service template yet; say so plainly instead of a renderer error
         return Outcome(S.FAILED, error=error(S.GENERATING, "unsupported", SERVICES_NOT_YET))
     files = render(spec)
+    # A fresh GENERATING renders the next attempt; a repair reaches here with
+    # run.spec already patched (REPAIRING set it), so each repair is one more
+    # attempt. attempt_count only advances in the committing transaction, so a
+    # crashed-and-rerun GENERATING recomputes the same number.
+    next_attempt = run.attempt_count + 1
 
     def write(c: Connection) -> None:
         stmt = insert(attempts).values(
-            run_id=run.id, attempt_no=FIRST_ATTEMPT, spec=run.spec, spec_hash=spec.spec_hash()
+            run_id=run.id, attempt_no=next_attempt, spec=run.spec, spec_hash=spec.spec_hash()
         )
         # A re-render replaces the attempt's spec and clears any stale tool results.
         c.execute(stmt.on_conflict_do_update(
@@ -151,7 +156,7 @@ def generating(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
         ))
         for path, content in files.items():
             stmt = insert(artifacts).values(
-                run_id=run.id, attempt_no=FIRST_ATTEMPT, path=path, content=content,
+                run_id=run.id, attempt_no=next_attempt, path=path, content=content,
                 sha256=hashlib.sha256(content.encode()).hexdigest(),
             )
             c.execute(stmt.on_conflict_do_update(
@@ -160,10 +165,10 @@ def generating(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
             ))
         # Files an earlier render produced but this one does not.
         c.execute(delete(artifacts).where(
-            artifacts.c.run_id == run.id, artifacts.c.attempt_no == FIRST_ATTEMPT,
+            artifacts.c.run_id == run.id, artifacts.c.attempt_no == next_attempt,
             artifacts.c.path.not_in(list(files)),
         ))
-        _set_run(c, run.id, attempt_count=FIRST_ATTEMPT)
+        _set_run(c, run.id, attempt_count=next_attempt)
 
     return Outcome(S.VALIDATING, write)
 
@@ -191,15 +196,26 @@ def validating(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
     duration_ms = int((ctx.clock() - started) * 1000)
     if result is not None and (failure := sandbox_outcome.failure(result)):
         err = error(S.VALIDATING, *failure)
-    findings: list[dict[str, Any]] = []
+    finding_objs: list[Finding] = []
     if result is not None:
         try:
-            findings = [f.model_dump(mode="json") for f in findings_from_result(result)]
+            finding_objs = findings_from_result(result)
         except NormaliseError as exc:
             # An unreadable report could hide findings: never treat it as clean.
             err = err or error(S.VALIDATING, "sandbox_error", f"tool report unreadable: {exc}")
+    findings = [f.model_dump(mode="json") for f in finding_objs]
     tool_results = result.model_dump(mode="json", by_alias=True) if result else None
     attempt_no = run.attempt_count
+
+    # Repair only when a rule can act and the attempt cap allows it. The gate is
+    # auto_fix, not models.fixable: llm_fix has no P0 repairer, so a run with
+    # only llm_fix (or clean) goes straight to ESTIMATING (blueprint 5).
+    if err:
+        next_status = S.FAILED
+    elif auto_fixable(finding_objs) and attempt_no < MAX_REPAIR_ATTEMPTS:
+        next_status = S.REPAIRING
+    else:
+        next_status = S.ESTIMATING
 
     def write(c: Connection) -> None:
         # Kept on failure too, so the failed attempt can be inspected.
@@ -207,7 +223,73 @@ def validating(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
             attempts.c.run_id == run.id, attempts.c.attempt_no == attempt_no,
         ).values(tool_results=tool_results, findings=findings, duration_ms=duration_ms))
 
-    return Outcome(S.FAILED if err else S.ESTIMATING, write, err)
+    return Outcome(next_status, write, err)
+
+
+def _patch_event(spec_data: dict[str, Any], attempt_no: int, patch: Any, applied: bool,
+                 why: str | None = None) -> dict[str, Any]:
+    """One `repair` event payload: what the rule changed, or why it was refused.
+
+    `from` is the value in the pre-patch spec, so the timeline reads
+    `encryption: false -> true` (blueprint 11 / Task 14).
+    """
+    payload: dict[str, Any] = {
+        "attempt": attempt_no, "path": patch.path, "from": resolve_pointer(spec_data, patch.path),
+        "to": patch.value, "by": patch.by, "finding": patch.finding, "applied": applied,
+    }
+    if why is not None:
+        payload["why"] = why
+    return payload
+
+
+def repairing(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
+    if run.spec is None:
+        raise RuntimeError("run has no spec in REPAIRING")
+    spec = InfraSpec.model_validate(run.spec)
+    attempt_no = run.attempt_count
+    with engine.connect() as conn:
+        rows = conn.execute(select(
+            attempts.c.attempt_no, attempts.c.findings, attempts.c.spec_hash,
+        ).where(attempts.c.run_id == run.id)).all()
+    by_no = {r.attempt_no: r for r in rows}
+    if attempt_no not in by_no:
+        raise RuntimeError(f"no attempt {attempt_no} to repair")
+    cur = [Finding.model_validate(f) for f in by_no[attempt_no].findings]
+    prev_row = by_no.get(attempt_no - 1)
+    prev = [Finding.model_validate(f) for f in prev_row.findings] if prev_row else None
+    seen = {r.spec_hash for r in rows}
+
+    plan = plan_repair(spec, cur)
+    new_hash = plan.spec.spec_hash()
+    go = next_after_repair(prev_findings=prev, cur_findings=cur, applied=plan.applied,
+                           new_hash=new_hash, seen_hashes=frozenset(seen))
+
+    locked = [r for r in plan.rejected if r.why == "locked_by_user"]
+    spec_data = run.spec
+    # A refused-by-lock finding becomes a user decision whether we go on or stop.
+    # Applied patches are recorded only when we commit the repair (go); if we
+    # stop, they are abandoned and must not appear as if they changed the spec.
+    events_payloads: list[dict[str, Any]] = [
+        _patch_event(spec_data, attempt_no, r.patch, applied=False, why=r.why) for r in locked
+    ]
+    if go:
+        events_payloads = [
+            _patch_event(spec_data, attempt_no, p, applied=True) for p in plan.applied
+        ] + events_payloads
+    stored_findings = [f.model_dump(mode="json") for f in plan.findings]
+    stored_patches = list(events_payloads)  # same records, kept on the attempt row
+    next_status = S.GENERATING if go else S.ESTIMATING
+
+    def write(c: Connection) -> None:
+        c.execute(update(attempts).where(
+            attempts.c.run_id == run.id, attempts.c.attempt_no == attempt_no,
+        ).values(findings=stored_findings, patches=stored_patches))
+        for payload in events_payloads:
+            c.execute(plain_insert(events).values(run_id=run.id, type="repair", payload=payload))
+        if go:
+            _set_run(c, run.id, spec=plan.spec.model_dump(mode="json"))
+
+    return Outcome(next_status, write)
 
 
 def estimating(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
@@ -224,5 +306,6 @@ HANDLERS: dict[RunStatus, Handler] = {
     S.PARSING: parsing,
     S.GENERATING: generating,
     S.VALIDATING: validating,
+    S.REPAIRING: repairing,
     S.ESTIMATING: estimating,
 }

@@ -12,7 +12,8 @@ Lease check: every status change first locks the run row and checks that
 this worker still holds it and the status is what it expects. A worker that
 was paused, lost its run to recovery and woke up writes nothing.
 
-One run at a time per worker process. No repair loop yet.
+One run at a time per worker process. The repair loop (VALIDATING, REPAIRING,
+GENERATING) runs in this same process across several commits.
 
 PARSING calls the LLM chosen by LLM_PROVIDER (see app.integrations.llm). With
 LLM_PROVIDER=gemini and no LLM_API_KEY the worker refuses to start.
@@ -55,8 +56,8 @@ S = RunStatus
 runs = Run.__table__
 events = RunEvent.__table__
 
-# QUEUED plus every state with a handler. REPAIRING and PUBLISHING are added
-# when their tasks exist; until then this worker never touches such runs.
+# QUEUED plus every state with a handler. PUBLISHING is added when its task
+# exists; until then this worker never touches a run in that state.
 CLAIMABLE: frozenset[RunStatus] = frozenset({S.QUEUED, *HANDLERS})
 
 # The only error classes allowed to move ESTIMATING to FAILED (see states.py).
