@@ -48,6 +48,32 @@ RULES: dict[str, Rule] = {
     "CKV_AWS_293": Rule(C.AUTO_FIX, "medium", "deletion protection off: set deletion_protection = true"),
     # Multi-AZ roughly doubles the database cost: the user decides.
     "CKV_AWS_157": Rule(C.NEEDS_USER, "low", "Multi-AZ off: doubles the database cost if enabled"),
+    # --- services (ECS Fargate + ALB). An HTTPS listener needs an ACM
+    # certificate the user owns, so the HTTP-only defaults are a user decision
+    # (blueprint section 5); the remaining service checks are baseline for a
+    # generated stack. No service field is tunable, so none is auto_fix.
+    "CKV_AWS_2": Rule(C.NEEDS_USER, "medium",
+                       "ALB serves HTTP: add an HTTPS listener by setting the service certificate ARN"),
+    "CKV_AWS_103": Rule(C.NEEDS_USER, "medium",
+                         "TLS 1.2 applies once an HTTPS listener exists; set the service certificate ARN"),
+    "CKV2_AWS_20": Rule(C.NEEDS_USER, "medium",
+                         "HTTP is not redirected to HTTPS until a certificate is set on the service"),
+    "CKV_AWS_91": Rule(C.ACCEPTED_BASELINE, "low",
+                        "ALB access logging needs a separate log bucket the user owns"),
+    "CKV2_AWS_28": Rule(C.ACCEPTED_BASELINE, "low",
+                         "a WAF web ACL is a separate, billed service the user attaches"),
+    "CKV_AWS_150": Rule(C.ACCEPTED_BASELINE, "low",
+                         "load balancer deletion protection would block tearing down a generated stack"),
+    "CKV_AWS_260": Rule(C.ACCEPTED_BASELINE, "low",
+                         "a public load balancer accepts internet traffic on port 80 by design"),
+    "CKV_AWS_158": Rule(C.ACCEPTED_BASELINE, "low",
+                         "log group uses AWS-managed encryption; a customer KMS key is not a default"),
+    "CKV_AWS_338": Rule(C.ACCEPTED_BASELINE, "low",
+                         "a one-year log retention is a cost and compliance choice the user owns"),
+    "CKV_AWS_336": Rule(C.ACCEPTED_BASELINE, "low",
+                         "a read-only root filesystem depends on the container image the user supplies"),
+    "CKV_AWS_378": Rule(C.ACCEPTED_BASELINE, "low",
+                         "backend traffic to tasks is HTTP; TLS terminates at the load balancer"),
     # --- accepted baseline: out of scope for a generated dev/staging stack
     "CKV2_AWS_11": Rule(C.ACCEPTED_BASELINE, "low",
                          "VPC flow logs need a log destination and retention policy the user owns"),

@@ -1,0 +1,23 @@
+{
+  "name": "api-stack",
+  "region": "us-east-1",
+  "environment": "prod",
+  "network": {"nat_gateway": "single"},
+  "services": [
+    {
+      "name": "web",
+      "port": 3000,
+      "cpu": 512,
+      "memory": 1024,
+      "public": true,
+      "autoscaling": {"min": 2, "max": 6, "target_cpu": 55}
+    }
+  ],
+  "databases": [{"name": "main", "deletion_protection": false, "backup_days": 0}],
+  "buckets": [
+    {"name": "uploads"},
+    {"name": "media"}
+  ],
+  "grants": [{"service": "web", "bucket": "uploads", "mode": "read_write"}],
+  "explicit": ["/services/0/autoscaling", "/buckets/1/name"]
+}

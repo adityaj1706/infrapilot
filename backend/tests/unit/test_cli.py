@@ -148,11 +148,17 @@ def test_unreadable_spec_exits_2(tmp_path, capsys, fake_sandbox, content):
     assert code == 2 and "spec" in stderr and fake_sandbox.calls == []
 
 
-def test_services_unsupported_exits_2_before_touching_disk(tmp_path, capsys, fake_sandbox):
-    spec = write_spec(tmp_path, {"name": "shop", "services": [{"name": "api"}]})
-    code, _, stderr = run(capsys, spec, tmp_path / "o")
-    assert code == 2 and "unsupported component" in stderr and "service template" in stderr
-    assert not (tmp_path / "o").exists() and fake_sandbox.calls == []
+def test_service_spec_renders_and_is_validated(tmp_path, capsys, fake_sandbox):
+    spec = write_spec(tmp_path, {
+        "name": "shop", "network": {"nat_gateway": "single"}, "services": [{"name": "api"}],
+    })
+    out = tmp_path / "o"
+    code, stdout, _ = run(capsys, spec, out)
+    assert code == 0
+    written = {p.name for p in out.glob("*.tf")}
+    assert "service_api.tf" in written and "variables.tf" in written
+    files, _ = fake_sandbox.calls[0]
+    assert "service_api.tf" in files
 
 
 def test_non_empty_dir_refused_and_untouched(tmp_path, capsys, fake_sandbox):
