@@ -1,0 +1,9 @@
+broken.tf
+--- old/broken.tf
++++ new/broken.tf
+@@ -1,4 +1,4 @@
+ resource "aws_s3_bucket" "extra" {
+- bucket   = "x"
++  bucket          = "x"
+   not_an_argument = true
+ }

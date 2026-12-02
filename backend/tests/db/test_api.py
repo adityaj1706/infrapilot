@@ -19,7 +19,7 @@ from app.api import events as events_module
 from app.api import runs as runs_module
 from app.api.main import create_app
 from app.models.seed import DEMO_USER_NAME
-from app.models.tables import Artifact, Project, Run, RunEvent, User
+from app.models.tables import Artifact, Project, Run, RunAttempt, RunEvent, User
 from app.runs.steps import parse_stub
 from app.runs.worker import Worker
 from tests.db.test_worker import HAPPY_EVENTS, FakeSandbox
@@ -27,6 +27,7 @@ from tests.db.test_worker import HAPPY_EVENTS, FakeSandbox
 pytestmark = pytest.mark.db
 
 runs, events, artifacts = Run.__table__, RunEvent.__table__, Artifact.__table__
+attempts = RunAttempt.__table__
 projects, users = Project.__table__, User.__table__
 
 
@@ -150,6 +151,7 @@ def test_project_run_status_and_files_end_to_end(client, committed_engine):
     assert run["status"] == "READY" and run["spec"]["name"] == "demo"
     assert [a["attempt_no"] for a in run["attempts"]] == [1]
     assert run["attempts"][0]["findings_count"] == 0
+    assert client.get(f"/api/runs/{run_id}/findings").json() == {"attempt": 1, "findings": []}
 
     files = client.get(f"/api/runs/{run_id}/files").json()
     assert files["attempt"] == 1 and "storage.tf" in {f["path"] for f in files["files"]}
@@ -166,6 +168,25 @@ def test_files_default_to_the_newest_attempt(client, committed_engine):
                                                   content=f"# attempt {n}", sha256="x"))
     assert client.get(f"/api/runs/{run_id}/files").json()["attempt"] == 2
     assert client.get(f"/api/runs/{run_id}/files?attempt=1").json()["files"][0]["content"] == "# attempt 1"
+
+
+FINDING = {"tool": "checkov", "check_id": "CKV_AWS_21", "severity": "medium",
+           "resource": "aws_s3_bucket.a", "file": "storage.tf", "message": "versioning",
+           "finding_class": "auto_fix"}
+
+
+def test_findings_default_to_the_newest_attempt(client, committed_engine):
+    run_id = submit(client, new_project(client)).json()["run_id"]
+    assert client.get(f"/api/runs/{run_id}/findings").json() == {"attempt": None, "findings": []}
+    with committed_engine.begin() as conn:
+        conn.execute(insert(attempts).values(run_id=run_id, attempt_no=1, spec={}, spec_hash="a",
+                                             findings=[FINDING]))
+        conn.execute(insert(attempts).values(run_id=run_id, attempt_no=2, spec={}, spec_hash="b"))
+    assert client.get(f"/api/runs/{run_id}/findings").json() == {"attempt": 2, "findings": []}
+    first = client.get(f"/api/runs/{run_id}/findings?attempt=1").json()
+    assert first == {"attempt": 1, "findings": [FINDING]}
+    assert_error(client.get(f"/api/runs/{run_id}/findings?attempt=3"), 404, "not_found")
+    assert_error(client.get(f"/api/runs/{run_id}/findings?attempt=0"), 422, "validation_error")
 
 
 def test_invalid_bodies_use_the_error_shape(client):
@@ -499,6 +520,7 @@ def test_sse_keepalive_and_stops_polling_after_disconnect(committed_engine, monk
 def test_unknown_or_foreign_ids_are_404(client, committed_engine):
     missing = uuid.uuid4()
     for method, path in [("GET", f"/api/runs/{missing}"), ("GET", f"/api/runs/{missing}/files"),
+                         ("GET", f"/api/runs/{missing}/findings"),
                          ("GET", f"/api/runs/{missing}/events"), ("POST", f"/api/runs/{missing}/cancel")]:
         assert_error(client.request(method, path), 404, "not_found")
     assert_error(submit(client, 999_999), 404, "not_found")
@@ -514,6 +536,7 @@ def test_unknown_or_foreign_ids_are_404(client, committed_engine):
                            .returning(runs.c.id)).scalar_one()
     assert_error(submit(client, pid), 404, "not_found")
     assert_error(client.get(f"/api/runs/{rid}"), 404, "not_found")
+    assert_error(client.get(f"/api/runs/{rid}/findings"), 404, "not_found")
     assert_error(client.post(f"/api/runs/{rid}/cancel"), 404, "not_found")
     assert run_row(committed_engine, rid).status == "QUEUED"
     assert client.get("/api/projects").json() == []

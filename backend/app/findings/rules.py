@@ -1,0 +1,83 @@
+"""How each Checkov check is classified, and why.
+
+Checkov run offline reports no severity, so the severity is ours. Every
+entry carries a reason; the `accepted_baseline` reasons are the documented
+baseline (blueprint section 5) and are listed in the PR body later.
+
+Check IDs and their meanings were checked against Checkov 3.4.11 in the
+sandbox image (`checkov --list --framework terraform`).
+
+A check with no entry is `llm_fix`: no rule exists for it. LLM repair is P1,
+so for now such findings stay open and are shown to the user.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+from app.findings.models import FindingClass
+
+C = FindingClass
+Severity = Literal["low", "medium", "high"]
+
+
+@dataclass(frozen=True)
+class Rule:
+    finding_class: FindingClass
+    severity: Severity
+    reason: str
+
+
+# `auto_fix` entries name the spec field a repair changes (Task 12). When the
+# user stated that field explicitly, the requirement lock turns the finding
+# into a user decision instead (for example a bucket the user asked to make public).
+RULES: dict[str, Rule] = {
+    # --- buckets: fixable through /buckets/N/{encryption,versioning,public_read}
+    "CKV_AWS_19": Rule(C.AUTO_FIX, "high", "encryption at rest off: set encryption = true"),
+    "CKV_AWS_21": Rule(C.AUTO_FIX, "medium", "versioning off: set versioning = true"),
+    "CKV_AWS_53": Rule(C.AUTO_FIX, "high", "public ACLs not blocked: set public_read = false"),
+    "CKV_AWS_54": Rule(C.AUTO_FIX, "high", "public policy not blocked: set public_read = false"),
+    "CKV_AWS_55": Rule(C.AUTO_FIX, "high", "public ACLs not ignored: set public_read = false"),
+    "CKV_AWS_56": Rule(C.AUTO_FIX, "high", "public buckets not restricted: set public_read = false"),
+    "CKV2_AWS_6": Rule(C.AUTO_FIX, "high", "no full public access block: set public_read = false"),
+    "CKV_AWS_70": Rule(C.AUTO_FIX, "high", "bucket policy allows any principal: set public_read = false"),
+    "CKV_AWS_20": Rule(C.AUTO_FIX, "high", "public READ ACL: set public_read = false"),
+    "CKV_AWS_57": Rule(C.AUTO_FIX, "high", "public WRITE ACL: set public_read = false"),
+    # --- databases: fixable through /databases/N/{backup_days,deletion_protection}
+    "CKV_AWS_133": Rule(C.AUTO_FIX, "medium", "no backups: set backup_days above 0"),
+    "CKV_AWS_293": Rule(C.AUTO_FIX, "medium", "deletion protection off: set deletion_protection = true"),
+    # Multi-AZ roughly doubles the database cost: the user decides.
+    "CKV_AWS_157": Rule(C.NEEDS_USER, "low", "Multi-AZ off: doubles the database cost if enabled"),
+    # --- accepted baseline: out of scope for a generated dev/staging stack
+    "CKV2_AWS_11": Rule(C.ACCEPTED_BASELINE, "low",
+                         "VPC flow logs need a log destination and retention policy the user owns"),
+    "CKV_AWS_394": Rule(C.ACCEPTED_BASELINE, "low",
+                         "zones are chosen by name from the region; pinning zone IDs is not modelled"),
+    "CKV_AWS_18": Rule(C.ACCEPTED_BASELINE, "low",
+                        "S3 access logging needs a separate log bucket the user owns"),
+    "CKV_AWS_144": Rule(C.ACCEPTED_BASELINE, "low",
+                         "cross-region replication doubles storage cost; not a default"),
+    "CKV_AWS_145": Rule(C.ACCEPTED_BASELINE, "low",
+                         "encrypted with S3-managed keys (SSE-S3); a customer KMS key is not a default"),
+    "CKV2_AWS_61": Rule(C.ACCEPTED_BASELINE, "low",
+                         "lifecycle rules depend on data the user stores; none is assumed"),
+    "CKV2_AWS_62": Rule(C.ACCEPTED_BASELINE, "low",
+                         "event notifications need a target the stack does not create"),
+    "CKV_AWS_353": Rule(C.ACCEPTED_BASELINE, "low", "Performance Insights is optional monitoring"),
+    "CKV_AWS_118": Rule(C.ACCEPTED_BASELINE, "low",
+                         "enhanced monitoring needs an extra IAM role; optional monitoring"),
+    "CKV_AWS_129": Rule(C.ACCEPTED_BASELINE, "low",
+                         "log exports to CloudWatch are optional and billed"),
+    "CKV2_AWS_30": Rule(C.ACCEPTED_BASELINE, "low",
+                         "query logging is optional and can log sensitive data"),
+    "CKV_AWS_161": Rule(C.ACCEPTED_BASELINE, "low",
+                         "access uses the RDS-managed master password, not IAM authentication"),
+    "CKV_AWS_226": Rule(C.ACCEPTED_BASELINE, "low",
+                         "the engine version is pinned on purpose; minor upgrades are the user's call"),
+}
+
+NO_RULE = Rule(C.LLM_FIX, "medium", "no rule for this check")
+
+
+def classify(check_id: str) -> Rule:
+    return RULES.get(check_id, NO_RULE)

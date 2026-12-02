@@ -1,4 +1,4 @@
-"""Runs: submit, read status and files, cancel.
+"""Runs: submit, read status, files and findings, cancel.
 
 Concurrency rests on database constraints, never on check-then-insert:
 `uq_runs_one_active_per_project` allows one active run per project, and
@@ -31,8 +31,10 @@ from app.api.schemas import (
     RunAccepted,
     RunCreate,
     RunFiles,
+    RunFindings,
     RunOut,
 )
+from app.findings.models import Finding
 from app.models.tables import Artifact, RunAttempt, RunEvent
 from app.runs.enqueue import ONE_ACTIVE_INDEX, insert_created_event
 from app.runs.states import ACTIVE, TERMINAL, RunStatus, assert_transition
@@ -159,6 +161,25 @@ def get_files(run_id: uuid.UUID, engine: EngineDep, user_id: UserIdDep,
     if not rows:
         raise ApiError(404, "not_found", f"attempt {attempt} has no files")
     return RunFiles(attempt=attempt, files=[FileOut(**f._mapping) for f in rows])
+
+
+@router.get("/runs/{run_id}/findings", response_model=RunFindings)
+def get_findings(run_id: uuid.UUID, engine: EngineDep, user_id: UserIdDep,
+                 attempt: Annotated[int | None, Query(ge=1)] = None) -> RunFindings:
+    """The attempt's classified findings (newest attempt by default)."""
+    with engine.connect() as conn:
+        assert_run_visible(conn, run_id, user_id)
+        query = select(attempts.c.attempt_no, attempts.c.findings).where(attempts.c.run_id == run_id)
+        if attempt is None:
+            row = conn.execute(query.order_by(attempts.c.attempt_no.desc()).limit(1)).first()
+            if row is None:
+                return RunFindings(attempt=None, findings=[])
+        else:
+            row = conn.execute(query.where(attempts.c.attempt_no == attempt)).first()
+            if row is None:
+                raise ApiError(404, "not_found", f"attempt {attempt} does not exist")
+    return RunFindings(attempt=row.attempt_no,
+                       findings=[Finding.model_validate(f) for f in row.findings])
 
 
 # --- cancel ---------------------------------------------------------------

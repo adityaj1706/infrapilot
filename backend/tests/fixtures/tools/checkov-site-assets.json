@@ -1,0 +1,845 @@
+{
+    "check_type": "terraform",
+    "results": {
+        "failed_checks": [
+            {
+                "check_id": "CKV_AWS_394",
+                "bc_check_id": null,
+                "check_name": "Ensure aws_availability_zones data source pins zone identity so its result set does not silently expand when AWS adds an Availability Zone",
+                "check_result": {
+                    "result": "FAILED",
+                    "evaluated_keys": []
+                },
+                "code_block": null,
+                "file_path": "/network.tf",
+                "file_abs_path": "/work/network.tf",
+                "repo_file_path": "/network.tf",
+                "file_line_range": [
+                    1,
+                    3
+                ],
+                "resource": "aws_availability_zones.available",
+                "evaluations": null,
+                "check_class": "checkov.terraform.checks.data.aws.AWSAvailabilityZonesUnfiltered",
+                "fixed_definition": null,
+                "entity_tags": null,
+                "caller_file_path": null,
+                "caller_file_line_range": null,
+                "resource_address": null,
+                "severity": null,
+                "bc_category": null,
+                "benchmarks": {},
+                "description": null,
+                "short_description": null,
+                "vulnerability_details": null,
+                "connected_node": null,
+                "guideline": null,
+                "details": [],
+                "check_len": null,
+                "definition_context_file_path": "/work/network.tf"
+            },
+            {
+                "check_id": "CKV_AWS_54",
+                "bc_check_id": null,
+                "check_name": "Ensure S3 bucket has block public policy enabled",
+                "check_result": {
+                    "result": "FAILED",
+                    "evaluated_keys": [
+                        "block_public_policy"
+                    ]
+                },
+                "code_block": null,
+                "file_path": "/storage.tf",
+                "file_abs_path": "/work/storage.tf",
+                "repo_file_path": "/storage.tf",
+                "file_line_range": [
+                    40,
+                    47
+                ],
+                "resource": "aws_s3_bucket_public_access_block.public-www",
+                "evaluations": null,
+                "check_class": "checkov.terraform.checks.resource.aws.S3BlockPublicPolicy",
+                "fixed_definition": null,
+                "entity_tags": null,
+                "caller_file_path": null,
+                "caller_file_line_range": null,
+                "resource_address": null,
+                "severity": null,
+                "bc_category": null,
+                "benchmarks": {},
+                "description": null,
+                "short_description": null,
+                "vulnerability_details": null,
+                "connected_node": null,
+                "guideline": null,
+                "details": [],
+                "check_len": null,
+                "definition_context_file_path": "/work/storage.tf"
+            },
+            {
+                "check_id": "CKV_AWS_56",
+                "bc_check_id": null,
+                "check_name": "Ensure S3 bucket has 'restrict_public_buckets' enabled",
+                "check_result": {
+                    "result": "FAILED",
+                    "evaluated_keys": [
+                        "restrict_public_buckets"
+                    ]
+                },
+                "code_block": null,
+                "file_path": "/storage.tf",
+                "file_abs_path": "/work/storage.tf",
+                "repo_file_path": "/storage.tf",
+                "file_line_range": [
+                    40,
+                    47
+                ],
+                "resource": "aws_s3_bucket_public_access_block.public-www",
+                "evaluations": null,
+                "check_class": "checkov.terraform.checks.resource.aws.S3RestrictPublicBuckets",
+                "fixed_definition": null,
+                "entity_tags": null,
+                "caller_file_path": null,
+                "caller_file_line_range": null,
+                "resource_address": null,
+                "severity": null,
+                "bc_category": null,
+                "benchmarks": {},
+                "description": null,
+                "short_description": null,
+                "vulnerability_details": null,
+                "connected_node": null,
+                "guideline": null,
+                "details": [],
+                "check_len": null,
+                "definition_context_file_path": "/work/storage.tf"
+            },
+            {
+                "check_id": "CKV_AWS_70",
+                "bc_check_id": null,
+                "check_name": "Ensure S3 bucket does not allow an action with any Principal",
+                "check_result": {
+                    "result": "FAILED",
+                    "evaluated_keys": [
+                        "policy"
+                    ]
+                },
+                "code_block": null,
+                "file_path": "/storage.tf",
+                "file_abs_path": "/work/storage.tf",
+                "repo_file_path": "/storage.tf",
+                "file_line_range": [
+                    49,
+                    64
+                ],
+                "resource": "aws_s3_bucket_policy.public-www",
+                "evaluations": null,
+                "check_class": "checkov.terraform.checks.resource.aws.S3AllowsAnyPrincipal",
+                "fixed_definition": null,
+                "entity_tags": null,
+                "caller_file_path": null,
+                "caller_file_line_range": null,
+                "resource_address": null,
+                "severity": null,
+                "bc_category": null,
+                "benchmarks": {},
+                "description": null,
+                "short_description": null,
+                "vulnerability_details": null,
+                "connected_node": null,
+                "guideline": null,
+                "details": [],
+                "check_len": null,
+                "definition_context_file_path": "/work/storage.tf"
+            },
+            {
+                "check_id": "CKV2_AWS_61",
+                "bc_check_id": null,
+                "check_name": "Ensure that an S3 bucket has a lifecycle configuration",
+                "check_result": {
+                    "result": "FAILED",
+                    "entity": {
+                        "aws_s3_bucket": {
+                            "assets": {
+                                "__end_line__": 5,
+                                "__start_line__": 3,
+                                "bucket_prefix": [
+                                    "site-assets-dev-assets-"
+                                ],
+                                "__address__": "aws_s3_bucket.assets"
+                            }
+                        }
+                    },
+                    "evaluated_keys": [
+                        "resource_type",
+                        "lifecycle_rule"
+                    ]
+                },
+                "code_block": null,
+                "file_path": "/storage.tf",
+                "file_abs_path": "/work/storage.tf",
+                "repo_file_path": "/storage.tf",
+                "file_line_range": [
+                    3,
+                    5
+                ],
+                "resource": "aws_s3_bucket.assets",
+                "evaluations": null,
+                "check_class": "checkov.common.graph.checks_infra.base_check",
+                "fixed_definition": null,
+                "entity_tags": null,
+                "caller_file_path": null,
+                "caller_file_line_range": null,
+                "resource_address": null,
+                "severity": null,
+                "bc_category": null,
+                "benchmarks": {},
+                "description": null,
+                "short_description": null,
+                "vulnerability_details": null,
+                "connected_node": null,
+                "guideline": null,
+                "details": [],
+                "check_len": null,
+                "definition_context_file_path": "/work/storage.tf"
+            },
+            {
+                "check_id": "CKV2_AWS_61",
+                "bc_check_id": null,
+                "check_name": "Ensure that an S3 bucket has a lifecycle configuration",
+                "check_result": {
+                    "result": "FAILED",
+                    "entity": {
+                        "aws_s3_bucket": {
+                            "public-www": {
+                                "__end_line__": 38,
+                                "__start_line__": 36,
+                                "bucket_prefix": [
+                                    "site-assets-dev-public-www-"
+                                ],
+                                "__address__": "aws_s3_bucket.public-www"
+                            }
+                        }
+                    },
+                    "evaluated_keys": [
+                        "resource_type",
+                        "lifecycle_rule"
+                    ]
+                },
+                "code_block": null,
+                "file_path": "/storage.tf",
+                "file_abs_path": "/work/storage.tf",
+                "repo_file_path": "/storage.tf",
+                "file_line_range": [
+                    36,
+                    38
+                ],
+                "resource": "aws_s3_bucket.public-www",
+                "evaluations": null,
+                "check_class": "checkov.common.graph.checks_infra.base_check",
+                "fixed_definition": null,
+                "entity_tags": null,
+                "caller_file_path": null,
+                "caller_file_line_range": null,
+                "resource_address": null,
+                "severity": null,
+                "bc_category": null,
+                "benchmarks": {},
+                "description": null,
+                "short_description": null,
+                "vulnerability_details": null,
+                "connected_node": null,
+                "guideline": null,
+                "details": [],
+                "check_len": null,
+                "definition_context_file_path": "/work/storage.tf"
+            },
+            {
+                "check_id": "CKV2_AWS_11",
+                "bc_check_id": null,
+                "check_name": "Ensure VPC flow logging is enabled in all VPCs",
+                "check_result": {
+                    "result": "FAILED",
+                    "entity": {
+                        "aws_vpc": {
+                            "main": {
+                                "__end_line__": 13,
+                                "__start_line__": 5,
+                                "cidr_block": [
+                                    "10.0.0.0/16"
+                                ],
+                                "enable_dns_hostnames": [
+                                    true
+                                ],
+                                "enable_dns_support": [
+                                    true
+                                ],
+                                "tags": [
+                                    {
+                                        "Name": "site-assets-dev"
+                                    }
+                                ],
+                                "__address__": "aws_vpc.main"
+                            }
+                        }
+                    },
+                    "evaluated_keys": [
+                        "networking",
+                        "resource_type"
+                    ]
+                },
+                "code_block": null,
+                "file_path": "/network.tf",
+                "file_abs_path": "/work/network.tf",
+                "repo_file_path": "/network.tf",
+                "file_line_range": [
+                    5,
+                    13
+                ],
+                "resource": "aws_vpc.main",
+                "evaluations": null,
+                "check_class": "checkov.common.graph.checks_infra.base_check",
+                "fixed_definition": null,
+                "entity_tags": {
+                    "Name": "site-assets-dev"
+                },
+                "caller_file_path": null,
+                "caller_file_line_range": null,
+                "resource_address": null,
+                "severity": null,
+                "bc_category": null,
+                "benchmarks": {},
+                "description": null,
+                "short_description": null,
+                "vulnerability_details": null,
+                "connected_node": null,
+                "guideline": null,
+                "details": [],
+                "check_len": null,
+                "definition_context_file_path": "/work/network.tf"
+            },
+            {
+                "check_id": "CKV2_AWS_62",
+                "bc_check_id": null,
+                "check_name": "Ensure S3 buckets should have event notifications enabled",
+                "check_result": {
+                    "result": "FAILED",
+                    "entity": {
+                        "aws_s3_bucket": {
+                            "assets": {
+                                "__end_line__": 5,
+                                "__start_line__": 3,
+                                "bucket_prefix": [
+                                    "site-assets-dev-assets-"
+                                ],
+                                "__address__": "aws_s3_bucket.assets"
+                            }
+                        }
+                    },
+                    "evaluated_keys": [
+                        "resource_type"
+                    ]
+                },
+                "code_block": null,
+                "file_path": "/storage.tf",
+                "file_abs_path": "/work/storage.tf",
+                "repo_file_path": "/storage.tf",
+                "file_line_range": [
+                    3,
+                    5
+                ],
+                "resource": "aws_s3_bucket.assets",
+                "evaluations": null,
+                "check_class": "checkov.common.graph.checks_infra.base_check",
+                "fixed_definition": null,
+                "entity_tags": null,
+                "caller_file_path": null,
+                "caller_file_line_range": null,
+                "resource_address": null,
+                "severity": null,
+                "bc_category": null,
+                "benchmarks": {},
+                "description": null,
+                "short_description": null,
+                "vulnerability_details": null,
+                "connected_node": null,
+                "guideline": null,
+                "details": [],
+                "check_len": null,
+                "definition_context_file_path": "/work/storage.tf"
+            },
+            {
+                "check_id": "CKV2_AWS_62",
+                "bc_check_id": null,
+                "check_name": "Ensure S3 buckets should have event notifications enabled",
+                "check_result": {
+                    "result": "FAILED",
+                    "entity": {
+                        "aws_s3_bucket": {
+                            "public-www": {
+                                "__end_line__": 38,
+                                "__start_line__": 36,
+                                "bucket_prefix": [
+                                    "site-assets-dev-public-www-"
+                                ],
+                                "__address__": "aws_s3_bucket.public-www"
+                            }
+                        }
+                    },
+                    "evaluated_keys": [
+                        "resource_type"
+                    ]
+                },
+                "code_block": null,
+                "file_path": "/storage.tf",
+                "file_abs_path": "/work/storage.tf",
+                "repo_file_path": "/storage.tf",
+                "file_line_range": [
+                    36,
+                    38
+                ],
+                "resource": "aws_s3_bucket.public-www",
+                "evaluations": null,
+                "check_class": "checkov.common.graph.checks_infra.base_check",
+                "fixed_definition": null,
+                "entity_tags": null,
+                "caller_file_path": null,
+                "caller_file_line_range": null,
+                "resource_address": null,
+                "severity": null,
+                "bc_category": null,
+                "benchmarks": {},
+                "description": null,
+                "short_description": null,
+                "vulnerability_details": null,
+                "connected_node": null,
+                "guideline": null,
+                "details": [],
+                "check_len": null,
+                "definition_context_file_path": "/work/storage.tf"
+            },
+            {
+                "check_id": "CKV_AWS_144",
+                "bc_check_id": null,
+                "check_name": "Ensure that S3 bucket has cross-region replication enabled",
+                "check_result": {
+                    "result": "FAILED",
+                    "entity": {
+                        "aws_s3_bucket": {
+                            "assets": {
+                                "__end_line__": 5,
+                                "__start_line__": 3,
+                                "bucket_prefix": [
+                                    "site-assets-dev-assets-"
+                                ],
+                                "__address__": "aws_s3_bucket.assets"
+                            }
+                        }
+                    },
+                    "evaluated_keys": [
+                        "rule/*/status",
+                        "resource_type",
+                        "replication_configuration/rules/*/status"
+                    ]
+                },
+                "code_block": null,
+                "file_path": "/storage.tf",
+                "file_abs_path": "/work/storage.tf",
+                "repo_file_path": "/storage.tf",
+                "file_line_range": [
+                    3,
+                    5
+                ],
+                "resource": "aws_s3_bucket.assets",
+                "evaluations": null,
+                "check_class": "checkov.common.graph.checks_infra.base_check",
+                "fixed_definition": null,
+                "entity_tags": null,
+                "caller_file_path": null,
+                "caller_file_line_range": null,
+                "resource_address": null,
+                "severity": null,
+                "bc_category": null,
+                "benchmarks": {},
+                "description": null,
+                "short_description": null,
+                "vulnerability_details": null,
+                "connected_node": null,
+                "guideline": null,
+                "details": [],
+                "check_len": null,
+                "definition_context_file_path": "/work/storage.tf"
+            },
+            {
+                "check_id": "CKV_AWS_144",
+                "bc_check_id": null,
+                "check_name": "Ensure that S3 bucket has cross-region replication enabled",
+                "check_result": {
+                    "result": "FAILED",
+                    "entity": {
+                        "aws_s3_bucket": {
+                            "public-www": {
+                                "__end_line__": 38,
+                                "__start_line__": 36,
+                                "bucket_prefix": [
+                                    "site-assets-dev-public-www-"
+                                ],
+                                "__address__": "aws_s3_bucket.public-www"
+                            }
+                        }
+                    },
+                    "evaluated_keys": [
+                        "rule/*/status",
+                        "resource_type",
+                        "replication_configuration/rules/*/status"
+                    ]
+                },
+                "code_block": null,
+                "file_path": "/storage.tf",
+                "file_abs_path": "/work/storage.tf",
+                "repo_file_path": "/storage.tf",
+                "file_line_range": [
+                    36,
+                    38
+                ],
+                "resource": "aws_s3_bucket.public-www",
+                "evaluations": null,
+                "check_class": "checkov.common.graph.checks_infra.base_check",
+                "fixed_definition": null,
+                "entity_tags": null,
+                "caller_file_path": null,
+                "caller_file_line_range": null,
+                "resource_address": null,
+                "severity": null,
+                "bc_category": null,
+                "benchmarks": {},
+                "description": null,
+                "short_description": null,
+                "vulnerability_details": null,
+                "connected_node": null,
+                "guideline": null,
+                "details": [],
+                "check_len": null,
+                "definition_context_file_path": "/work/storage.tf"
+            },
+            {
+                "check_id": "CKV_AWS_18",
+                "bc_check_id": null,
+                "check_name": "Ensure the S3 bucket has access logging enabled",
+                "check_result": {
+                    "result": "FAILED",
+                    "entity": {
+                        "aws_s3_bucket": {
+                            "assets": {
+                                "__end_line__": 5,
+                                "__start_line__": 3,
+                                "bucket_prefix": [
+                                    "site-assets-dev-assets-"
+                                ],
+                                "__address__": "aws_s3_bucket.assets"
+                            }
+                        }
+                    },
+                    "evaluated_keys": [
+                        "resource_type",
+                        "logging"
+                    ]
+                },
+                "code_block": null,
+                "file_path": "/storage.tf",
+                "file_abs_path": "/work/storage.tf",
+                "repo_file_path": "/storage.tf",
+                "file_line_range": [
+                    3,
+                    5
+                ],
+                "resource": "aws_s3_bucket.assets",
+                "evaluations": null,
+                "check_class": "checkov.common.graph.checks_infra.base_check",
+                "fixed_definition": null,
+                "entity_tags": null,
+                "caller_file_path": null,
+                "caller_file_line_range": null,
+                "resource_address": null,
+                "severity": null,
+                "bc_category": null,
+                "benchmarks": {},
+                "description": null,
+                "short_description": null,
+                "vulnerability_details": null,
+                "connected_node": null,
+                "guideline": null,
+                "details": [],
+                "check_len": null,
+                "definition_context_file_path": "/work/storage.tf"
+            },
+            {
+                "check_id": "CKV_AWS_18",
+                "bc_check_id": null,
+                "check_name": "Ensure the S3 bucket has access logging enabled",
+                "check_result": {
+                    "result": "FAILED",
+                    "entity": {
+                        "aws_s3_bucket": {
+                            "public-www": {
+                                "__end_line__": 38,
+                                "__start_line__": 36,
+                                "bucket_prefix": [
+                                    "site-assets-dev-public-www-"
+                                ],
+                                "__address__": "aws_s3_bucket.public-www"
+                            }
+                        }
+                    },
+                    "evaluated_keys": [
+                        "resource_type",
+                        "logging"
+                    ]
+                },
+                "code_block": null,
+                "file_path": "/storage.tf",
+                "file_abs_path": "/work/storage.tf",
+                "repo_file_path": "/storage.tf",
+                "file_line_range": [
+                    36,
+                    38
+                ],
+                "resource": "aws_s3_bucket.public-www",
+                "evaluations": null,
+                "check_class": "checkov.common.graph.checks_infra.base_check",
+                "fixed_definition": null,
+                "entity_tags": null,
+                "caller_file_path": null,
+                "caller_file_line_range": null,
+                "resource_address": null,
+                "severity": null,
+                "bc_category": null,
+                "benchmarks": {},
+                "description": null,
+                "short_description": null,
+                "vulnerability_details": null,
+                "connected_node": null,
+                "guideline": null,
+                "details": [],
+                "check_len": null,
+                "definition_context_file_path": "/work/storage.tf"
+            },
+            {
+                "check_id": "CKV_AWS_21",
+                "bc_check_id": null,
+                "check_name": "Ensure all data stored in the S3 bucket have versioning enabled",
+                "check_result": {
+                    "result": "FAILED",
+                    "entity": {
+                        "aws_s3_bucket": {
+                            "public-www": {
+                                "__end_line__": 38,
+                                "__start_line__": 36,
+                                "bucket_prefix": [
+                                    "site-assets-dev-public-www-"
+                                ],
+                                "__address__": "aws_s3_bucket.public-www"
+                            }
+                        }
+                    },
+                    "evaluated_keys": [
+                        "versioning_configuration/status",
+                        "versioning/enabled",
+                        "resource_type"
+                    ]
+                },
+                "code_block": null,
+                "file_path": "/storage.tf",
+                "file_abs_path": "/work/storage.tf",
+                "repo_file_path": "/storage.tf",
+                "file_line_range": [
+                    36,
+                    38
+                ],
+                "resource": "aws_s3_bucket.public-www",
+                "evaluations": null,
+                "check_class": "checkov.common.graph.checks_infra.base_check",
+                "fixed_definition": null,
+                "entity_tags": null,
+                "caller_file_path": null,
+                "caller_file_line_range": null,
+                "resource_address": null,
+                "severity": null,
+                "bc_category": null,
+                "benchmarks": {},
+                "description": null,
+                "short_description": null,
+                "vulnerability_details": null,
+                "connected_node": null,
+                "guideline": null,
+                "details": [],
+                "check_len": null,
+                "definition_context_file_path": "/work/storage.tf"
+            },
+            {
+                "check_id": "CKV_AWS_145",
+                "bc_check_id": null,
+                "check_name": "Ensure that S3 buckets are encrypted with KMS by default",
+                "check_result": {
+                    "result": "FAILED",
+                    "entity": {
+                        "aws_s3_bucket": {
+                            "assets": {
+                                "__end_line__": 5,
+                                "__start_line__": 3,
+                                "bucket_prefix": [
+                                    "site-assets-dev-assets-"
+                                ],
+                                "__address__": "aws_s3_bucket.assets"
+                            }
+                        }
+                    },
+                    "evaluated_keys": [
+                        "rule/apply_server_side_encryption_by_default/sse_algorithm",
+                        "resource_type",
+                        "server_side_encryption_configuration/rule/apply_server_side_encryption_by_default/sse_algorithm"
+                    ]
+                },
+                "code_block": null,
+                "file_path": "/storage.tf",
+                "file_abs_path": "/work/storage.tf",
+                "repo_file_path": "/storage.tf",
+                "file_line_range": [
+                    3,
+                    5
+                ],
+                "resource": "aws_s3_bucket.assets",
+                "evaluations": null,
+                "check_class": "checkov.common.graph.checks_infra.base_check",
+                "fixed_definition": null,
+                "entity_tags": null,
+                "caller_file_path": null,
+                "caller_file_line_range": null,
+                "resource_address": null,
+                "severity": null,
+                "bc_category": null,
+                "benchmarks": {},
+                "description": null,
+                "short_description": null,
+                "vulnerability_details": null,
+                "connected_node": null,
+                "guideline": null,
+                "details": [],
+                "check_len": null,
+                "definition_context_file_path": "/work/storage.tf"
+            },
+            {
+                "check_id": "CKV_AWS_145",
+                "bc_check_id": null,
+                "check_name": "Ensure that S3 buckets are encrypted with KMS by default",
+                "check_result": {
+                    "result": "FAILED",
+                    "entity": {
+                        "aws_s3_bucket": {
+                            "public-www": {
+                                "__end_line__": 38,
+                                "__start_line__": 36,
+                                "bucket_prefix": [
+                                    "site-assets-dev-public-www-"
+                                ],
+                                "__address__": "aws_s3_bucket.public-www"
+                            }
+                        }
+                    },
+                    "evaluated_keys": [
+                        "rule/apply_server_side_encryption_by_default/sse_algorithm",
+                        "resource_type",
+                        "server_side_encryption_configuration/rule/apply_server_side_encryption_by_default/sse_algorithm"
+                    ]
+                },
+                "code_block": null,
+                "file_path": "/storage.tf",
+                "file_abs_path": "/work/storage.tf",
+                "repo_file_path": "/storage.tf",
+                "file_line_range": [
+                    36,
+                    38
+                ],
+                "resource": "aws_s3_bucket.public-www",
+                "evaluations": null,
+                "check_class": "checkov.common.graph.checks_infra.base_check",
+                "fixed_definition": null,
+                "entity_tags": null,
+                "caller_file_path": null,
+                "caller_file_line_range": null,
+                "resource_address": null,
+                "severity": null,
+                "bc_category": null,
+                "benchmarks": {},
+                "description": null,
+                "short_description": null,
+                "vulnerability_details": null,
+                "connected_node": null,
+                "guideline": null,
+                "details": [],
+                "check_len": null,
+                "definition_context_file_path": "/work/storage.tf"
+            },
+            {
+                "check_id": "CKV2_AWS_6",
+                "bc_check_id": null,
+                "check_name": "Ensure that S3 bucket has a Public Access block",
+                "check_result": {
+                    "result": "FAILED",
+                    "entity": {
+                        "aws_s3_bucket": {
+                            "public-www": {
+                                "__end_line__": 38,
+                                "__start_line__": 36,
+                                "bucket_prefix": [
+                                    "site-assets-dev-public-www-"
+                                ],
+                                "__address__": "aws_s3_bucket.public-www"
+                            }
+                        }
+                    },
+                    "evaluated_keys": [
+                        "block_public_acls",
+                        "resource_type",
+                        "block_public_policy"
+                    ]
+                },
+                "code_block": null,
+                "file_path": "/storage.tf",
+                "file_abs_path": "/work/storage.tf",
+                "repo_file_path": "/storage.tf",
+                "file_line_range": [
+                    36,
+                    38
+                ],
+                "resource": "aws_s3_bucket.public-www",
+                "evaluations": null,
+                "check_class": "checkov.common.graph.checks_infra.base_check",
+                "fixed_definition": null,
+                "entity_tags": null,
+                "caller_file_path": null,
+                "caller_file_line_range": null,
+                "resource_address": null,
+                "severity": null,
+                "bc_category": null,
+                "benchmarks": {},
+                "description": null,
+                "short_description": null,
+                "vulnerability_details": null,
+                "connected_node": null,
+                "guideline": null,
+                "details": [],
+                "check_len": null,
+                "definition_context_file_path": "/work/storage.tf"
+            }
+        ]
+    },
+    "summary": {
+        "passed": 27,
+        "failed": 17,
+        "skipped": 0,
+        "parsing_errors": 0,
+        "resource_count": 20,
+        "checkov_version": "3.4.11"
+    }
+}

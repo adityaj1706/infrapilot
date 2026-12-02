@@ -9,6 +9,7 @@ import json
 import threading
 import time
 import uuid
+from pathlib import Path
 
 import docker.errors
 import pytest
@@ -31,7 +32,12 @@ pytestmark = pytest.mark.db
 runs, events = Run.__table__, RunEvent.__table__
 attempts, artifacts = RunAttempt.__table__, Artifact.__table__
 DEMO_FILES = set(render(InfraSpec.model_validate(DEMO_SPEC)))
-CHECKOV_OK = '{"summary": {"passed": 3, "failed": 1, "parsing_errors": 0}}'
+# Shaped like real Checkov output: failed checks are listed under "results".
+CHECKOV_OK = json.dumps({
+    "check_type": "terraform",
+    "results": {"passed_checks": [], "failed_checks": [], "skipped_checks": [], "parsing_errors": []},
+    "summary": {"passed": 3, "failed": 0, "skipped": 0, "parsing_errors": 0},
+})
 HAPPY_EVENTS = [("QUEUED", "PARSING"), ("parsed",), ("PARSING", "GENERATING"),
                 ("GENERATING", "VALIDATING"),
                 ("VALIDATING", "ESTIMATING"), ("ESTIMATING", "READY")]
@@ -159,6 +165,63 @@ def test_validating_failures_end_failed_with_class(committed_engine, outcome, cl
         tool_results = conn.scalar(select(attempts.c.tool_results).where(attempts.c.run_id == run_id))
     assert last == {"from": "VALIDATING", "to": "FAILED", "error": run.error}
     assert (tool_results is not None) == has_results  # kept for inspection when there is a result
+
+
+# --- findings ---------------------------------------------------------------------------
+
+FIXTURES = Path(__file__).parent.parent / "fixtures" / "tools"
+
+
+def with_checkov(report: str) -> SandboxResult:
+    """A passing Terraform run whose Checkov step printed `report`."""
+    return SandboxResult(schema_version=1, steps=[
+        _step("fmt"), _step("init"), _step("validate"), _step("checkov", 1, report)])
+
+
+def attempt_findings(engine, run_id):
+    with engine.connect() as conn:
+        return conn.scalar(select(attempts.c.findings).where(attempts.c.run_id == run_id))
+
+
+def test_validating_stores_classified_findings(committed_engine):
+    eng = committed_engine
+    report = (FIXTURES / "checkov-site-assets.json").read_text(encoding="utf-8")
+    run_id = new_run(eng)
+    make_worker(eng, sandbox=FakeSandbox(with_checkov(report))).run_once()
+    assert get_run(eng, run_id).status == "READY"  # findings are data, not a failure (no repair yet)
+    findings = attempt_findings(eng, run_id)
+    assert len(findings) == 17
+    by_key = {(f["check_id"], f["resource"]): f for f in findings}
+    public_block = by_key[("CKV_AWS_54", "aws_s3_bucket_public_access_block.public-www")]
+    assert public_block["finding_class"] == "auto_fix" and public_block["severity"] == "high"
+    assert by_key[("CKV_AWS_144", "aws_s3_bucket.assets")]["finding_class"] == "accepted_baseline"
+    assert by_key[("CKV_AWS_21", "aws_s3_bucket.public-www")]["file"] == "storage.tf"
+
+
+def test_unreadable_checkov_report_fails_instead_of_looking_clean(committed_engine):
+    """Counts say 1 failed but no failed check is listed: a report we cannot trust."""
+    eng = committed_engine
+    summary_only = json.dumps({"summary": {"passed": 3, "failed": 1, "parsing_errors": 0}})
+    run_id = new_run(eng)
+    make_worker(eng, sandbox=FakeSandbox(with_checkov(summary_only))).run_once()
+    run = get_run(eng, run_id)
+    assert run.status == "FAILED" and run.error["class"] == "sandbox_error"
+    assert "unreadable" in run.error["message"]
+
+
+def test_template_errors_are_kept_as_internal_findings(committed_engine):
+    eng = committed_engine
+    fmt_out = (FIXTURES / "fmt-diff.txt").read_text(encoding="utf-8")
+    validate_out = (FIXTURES / "validate-error.json").read_text(encoding="utf-8")
+    outcome = SandboxResult(schema_version=1, steps=[
+        _step("fmt", 3, fmt_out), _step("init"), _step("validate", 1, validate_out)])
+    run_id = new_run(eng)
+    make_worker(eng, sandbox=FakeSandbox(outcome)).run_once()
+    run = get_run(eng, run_id)
+    assert run.status == "FAILED" and run.error["class"] == "internal"  # never repaired
+    findings = attempt_findings(eng, run_id)
+    assert {(f["tool"], f["finding_class"]) for f in findings} == {
+        ("terraform_fmt", "internal"), ("terraform_validate", "internal")}
 
 
 # --- PARSING with the real parser and a scripted LLM -------------------------------
@@ -373,6 +436,20 @@ def test_rerun_of_generating_replaces_leftover_files(committed_engine):
                                  .where(artifacts.c.run_id == run_id)).all())
     assert set(rows) == DEMO_FILES and rows["storage.tf"] != "stale"
     assert count(eng, attempts, run_id) == 1
+
+
+def test_rerun_of_generating_clears_stale_findings(committed_engine):
+    eng = committed_engine
+    w = make_worker(eng)
+    run_id, run = _in_state(eng, w, S.GENERATING, spec=DEMO_SPEC)
+    stale = {"tool": "checkov", "check_id": "CKV_X", "finding_class": "llm_fix"}
+    with eng.begin() as conn:
+        conn.execute(attempts.insert().values(run_id=run_id, attempt_no=1, spec=DEMO_SPEC, spec_hash="x",
+                                              findings=[stale]))
+    out = generating(w.ctx, eng, run)
+    with eng.begin() as conn:
+        out.write(conn)
+    assert attempt_findings(eng, run_id) == []
 
 
 # --- lease check ----------------------------------------------------------------------------

@@ -73,6 +73,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/runs/{run_id}/findings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Findings
+         * @description The attempt's classified findings (newest attempt by default).
+         */
+        get: operations["get_findings_api_runs__run_id__findings_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/runs/{run_id}/cancel": {
         parameters: {
             query?: never;
@@ -157,6 +177,43 @@ export interface components {
             /** Sha256 */
             sha256: string;
         };
+        /** Finding */
+        Finding: {
+            /**
+             * Tool
+             * @enum {string}
+             */
+            tool: "terraform_fmt" | "terraform_validate" | "tflint" | "checkov";
+            /** Check Id */
+            check_id: string;
+            /**
+             * Severity
+             * @default medium
+             * @enum {string}
+             */
+            severity: "low" | "medium" | "high";
+            /**
+             * Resource
+             * @default
+             */
+            resource: string;
+            /**
+             * File
+             * @default
+             */
+            file: string;
+            /**
+             * Message
+             * @default
+             */
+            message: string;
+            finding_class: components["schemas"]["FindingClass"];
+        };
+        /**
+         * FindingClass
+         * @enum {string}
+         */
+        FindingClass: "internal" | "auto_fix" | "llm_fix" | "needs_user" | "accepted_baseline";
         /** ProjectCreate */
         ProjectCreate: {
             /** Name */
@@ -233,6 +290,13 @@ export interface components {
             attempt: number | null;
             /** Files */
             files: components["schemas"]["FileOut"][];
+        };
+        /** RunFindings */
+        RunFindings: {
+            /** Attempt */
+            attempt: number | null;
+            /** Findings */
+            findings: components["schemas"]["Finding"][];
         };
         /** RunOut */
         RunOut: {
@@ -495,6 +559,48 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RunFiles"];
+                };
+            };
+            /** @description Client Error */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Server Error */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    get_findings_api_runs__run_id__findings_get: {
+        parameters: {
+            query?: {
+                attempt?: number | null;
+            };
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunFindings"];
                 };
             };
             /** @description Client Error */

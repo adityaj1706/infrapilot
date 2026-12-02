@@ -22,6 +22,7 @@ from sqlalchemy import Connection, Engine, delete, func, select, update
 from sqlalchemy import insert as plain_insert
 from sqlalchemy.dialects.postgresql import insert
 
+from app.findings.normalise import NormaliseError, findings_from_result
 from app.models.tables import Artifact, Run, RunAttempt, RunEvent
 from app.runs.states import RunStatus
 from app.sandbox import outcome as sandbox_outcome
@@ -146,7 +147,7 @@ def generating(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
         c.execute(stmt.on_conflict_do_update(
             index_elements=["run_id", "attempt_no"],
             set_={"spec": stmt.excluded.spec, "spec_hash": stmt.excluded.spec_hash,
-                  "tool_results": None, "duration_ms": None},
+                  "tool_results": None, "findings": [], "duration_ms": None},
         ))
         for path, content in files.items():
             stmt = insert(artifacts).values(
@@ -190,6 +191,13 @@ def validating(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
     duration_ms = int((ctx.clock() - started) * 1000)
     if result is not None and (failure := sandbox_outcome.failure(result)):
         err = error(S.VALIDATING, *failure)
+    findings: list[dict[str, Any]] = []
+    if result is not None:
+        try:
+            findings = [f.model_dump(mode="json") for f in findings_from_result(result)]
+        except NormaliseError as exc:
+            # An unreadable report could hide findings: never treat it as clean.
+            err = err or error(S.VALIDATING, "sandbox_error", f"tool report unreadable: {exc}")
     tool_results = result.model_dump(mode="json", by_alias=True) if result else None
     attempt_no = run.attempt_count
 
@@ -197,7 +205,7 @@ def validating(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
         # Kept on failure too, so the failed attempt can be inspected.
         c.execute(update(attempts).where(
             attempts.c.run_id == run.id, attempts.c.attempt_no == attempt_no,
-        ).values(tool_results=tool_results, duration_ms=duration_ms))
+        ).values(tool_results=tool_results, findings=findings, duration_ms=duration_ms))
 
     return Outcome(S.FAILED if err else S.ESTIMATING, write, err)
 
