@@ -193,8 +193,9 @@ fills the work area fails cleanly; timeout and no-network tests still pass;
 cleanup removes a finished run's container and keeps an active run's.
 
 ### Task 19: Failure states, replay mode and an end-to-end test
-- UI for REJECTED, FAILED (Retry creates a new run), CANCELED, and the
-  "Reconnecting" hint after 3 s.
+- Retry button on FAILED: creates a new run with the same prompt. The
+  REJECTED, FAILED and CANCELED panels and the "Reconnecting" hint after 3 s
+  already exist (Task 10); cover them in the Playwright tests.
 - Replay mode: recorded LLM and Infracost responses, real sandbox, real UI.
 - One Playwright flow in replay mode: prompt to READY to PR link (mocked
   GitHub).
