@@ -59,6 +59,10 @@ def checkov_findings(stdout: str) -> list[Finding]:
         failed = rep["results"].get("failed_checks") if isinstance(rep["results"], dict) else None
         if not isinstance(failed, list):
             raise NormaliseError("checkov report has no failed_checks list")
+        summary = rep.get("summary")
+        if not isinstance(summary, dict) or summary.get("failed") != len(failed):
+            # Counts that disagree with the list mean checks we cannot see.
+            raise NormaliseError("checkov failed_checks do not match the summary count")
         for entry in failed:
             if not isinstance(entry, dict):
                 raise NormaliseError("checkov failed check is not an object")

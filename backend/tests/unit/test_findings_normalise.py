@@ -88,9 +88,13 @@ def test_empty_scan_has_no_findings():
         json.dumps({"results": {"failed_checks": ["x"]}}),
         report({"resource": "r", "file_path": "/f.tf", "check_name": "n"}),  # no check_id
         report(failed_check() | {"resource": None}),
+        # Summary says 2 failed, the list has none: checks we cannot see.
+        json.dumps({"results": {"failed_checks": []},
+                    "summary": {"passed": 3, "failed": 2, "parsing_errors": 0}}),
+        json.dumps({"results": {"failed_checks": []}}),  # no summary to check the list against
     ],
     ids=["not-json", "not-object", "summary-only", "no-failed-checks", "failed-not-list",
-         "entry-not-object", "no-check-id", "bad-resource"],
+         "entry-not-object", "no-check-id", "bad-resource", "count-mismatch", "no-summary"],
 )
 def test_malformed_checkov_report_raises(stdout):
     with pytest.raises(NormaliseError):
