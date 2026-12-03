@@ -1,0 +1,18 @@
+{
+  "name": "two-svc",
+  "region": "eu-west-1",
+  "environment": "staging",
+  "network": {"nat_gateway": "single"},
+  "services": [
+    {"name": "api", "port": 3000, "public": true,
+     "autoscaling": {"min": 2, "max": 6, "target_cpu": 50}},
+    {"name": "worker", "port": 8080, "public": false, "cpu": 512, "memory": 1024}
+  ],
+  "databases": [{"name": "orders"}],
+  "buckets": [{"name": "uploads"}, {"name": "reports"}],
+  "grants": [
+    {"service": "api", "bucket": "uploads", "mode": "read_write"},
+    {"service": "worker", "bucket": "uploads", "mode": "read"},
+    {"service": "worker", "bucket": "reports", "mode": "read_write"}
+  ]
+}

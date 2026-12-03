@@ -48,9 +48,15 @@ def resource_block(hcl: str, rtype: str, name: str) -> str | None:
     return match.group(1) if match else None
 
 
+def data_block(hcl: str, dtype: str, name: str) -> str:
+    match = re.search(rf'^data "{dtype}" "{name}" \{{\n(.*?)^\}}', hcl, re.M | re.S)
+    assert match, f"data {dtype}.{name} not found"
+    return match.group(1)
+
+
 def test_fixture_specs_exist():
     assert [p.stem for p in SPECS] == [
-        "api-stack", "base-network", "internal-api", "shop-data", "site-assets"
+        "api-stack", "base-network", "internal-api", "shop-data", "site-assets", "two-services"
     ]
 
 
@@ -230,14 +236,22 @@ def test_container_image_and_cpu_memory_come_from_the_spec():
     assert '"containerPort": 8080' in task or "containerPort = 8080" in task
 
 
-def test_https_listener_is_conditional_on_a_certificate():
+def test_certificate_adds_https_and_turns_http_into_a_redirect():
     hcl = service_file({"name": "api"})
     https = resource_block(hcl, "aws_lb_listener", "api_https")
     assert https is not None
     assert "var.api_certificate_arn == null ? 0 : 1" in https  # no cert -> no HTTPS listener
-    # The HTTP listener is always present and forwards to the target group.
+    # One HTTP listener: it forwards with no certificate and only redirects with one.
     http = resource_block(hcl, "aws_lb_listener", "api_http")
-    assert arg(http, "protocol") == '"HTTP"' and "aws_lb_target_group.api.arn" in http
+    assert arg(http, "protocol") == '"HTTP"'
+    forward, redirect = http.split('dynamic "default_action"')[1:]
+    assert "var.api_certificate_arn == null ? [1] : []" in forward
+    assert "aws_lb_target_group.api.arn" in forward
+    assert "var.api_certificate_arn == null ? [] : [1]" in redirect
+    assert '"HTTPS"' in redirect and '"HTTP_301"' in redirect and "target_group" not in redirect
+    # The service waits for whichever listener forwards to it.
+    service = resource_block(hcl, "aws_ecs_service", "api")
+    assert "aws_lb_listener.api_http, aws_lb_listener.api_https" in service
 
 
 def test_database_security_group_admits_only_the_service():
@@ -279,6 +293,26 @@ def test_grant_becomes_least_privilege_iam_on_the_task_role(mode, present, absen
         assert action not in body, action
     # The grant is scoped to the bucket's ARN, not "*".
     assert "aws_s3_bucket.data.arn" in body
+
+
+def test_two_services_each_reach_the_database_and_only_their_own_grants():
+    files = render(load(FIXTURES / "specs" / "two-services.json"))
+    api, worker = files["service_api.tf"], files["service_worker.tf"]
+    # The one database admits each service through its own rule.
+    for name, hcl in (("api", api), ("worker", worker)):
+        rule = resource_block(hcl, "aws_vpc_security_group_ingress_rule", f"{name}_to_orders")
+        assert arg(rule, "referenced_security_group_id") == f"aws_security_group.{name}_svc.id"
+    # Grants attach to their own service's task role only.
+    assert "aws_s3_bucket.reports" not in api  # api has no grant on reports
+    reports = resource_block(worker, "aws_iam_role_policy", "worker_grant_reports")
+    assert arg(reports, "role") == "aws_iam_role.worker_task.id"
+    assert "s3:PutObject" not in data_block(worker, "aws_iam_policy_document", "worker_grant_uploads")
+    assert "s3:PutObject" in data_block(worker, "aws_iam_policy_document", "worker_grant_reports")
+    # Separate load balancers, variables and outputs; names do not collide.
+    for name in ("api", "worker"):
+        assert f'variable "{name}_image"' in files["variables.tf"]
+    assert "service_api_alb_dns_name" in files["outputs.tf"]
+    assert "service_worker_alb_dns_name" in files["outputs.tf"]
 
 
 def test_no_grant_policy_without_a_grant():

@@ -169,14 +169,34 @@ resource "aws_lb_target_group" "worker" {
   }
 }
 
+# Port 80. Without a certificate it serves the app; with one it only
+# redirects to HTTPS, so no request reaches the app unencrypted. One listener
+# with a conditional action (not two counted listeners): setting the
+# certificate later updates it in place instead of replacing it on port 80.
 resource "aws_lb_listener" "worker_http" {
   load_balancer_arn = aws_lb.worker.arn
   port              = 80
   protocol          = "HTTP"
 
-  default_action {
-    type             = "forward"
-    target_group_arn = aws_lb_target_group.worker.arn
+  dynamic "default_action" {
+    for_each = var.worker_certificate_arn == null ? [1] : []
+    content {
+      type             = "forward"
+      target_group_arn = aws_lb_target_group.worker.arn
+    }
+  }
+
+  dynamic "default_action" {
+    for_each = var.worker_certificate_arn == null ? [] : [1]
+    content {
+      type = "redirect"
+
+      redirect {
+        port        = "443"
+        protocol    = "HTTPS"
+        status_code = "HTTP_301"
+      }
+    }
   }
 }
 
@@ -216,8 +236,8 @@ resource "aws_ecs_service" "worker" {
     container_port   = 8080
   }
 
-  # The service cannot register targets until the listener exists.
-  depends_on = [aws_lb_listener.worker_http]
+  # The service cannot register targets until a listener forwards to them.
+  depends_on = [aws_lb_listener.worker_http, aws_lb_listener.worker_https]
 }
 
 # --- Autoscaling (target tracking on average CPU) --------------------------

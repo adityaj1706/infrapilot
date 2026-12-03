@@ -57,7 +57,7 @@ RULES: dict[str, Rule] = {
     "CKV_AWS_103": Rule(C.NEEDS_USER, "medium",
                          "TLS 1.2 applies once an HTTPS listener exists; set the service certificate ARN"),
     "CKV2_AWS_20": Rule(C.NEEDS_USER, "medium",
-                         "HTTP is not redirected to HTTPS until a certificate is set on the service"),
+                         "HTTP redirects to HTTPS only once the service certificate ARN is set"),
     "CKV_AWS_91": Rule(C.ACCEPTED_BASELINE, "low",
                         "ALB access logging needs a separate log bucket the user owns"),
     "CKV2_AWS_28": Rule(C.ACCEPTED_BASELINE, "low",
