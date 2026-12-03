@@ -12,7 +12,7 @@ import pytest
 from app.findings.models import FindingClass
 from app.findings.normalise import findings_from_result
 from app.findings.repair import auto_fixable, plan_repair
-from app.findings.rules import RULES
+from app.findings.rules import PUBLIC_PROD_LB, RULES, classify_for_spec
 from app.sandbox import outcome
 from app.sandbox.runner import run_sandbox
 from app.spec.models import InfraSpec
@@ -48,6 +48,13 @@ def test_service_stack_validates_and_its_findings_drive_the_repair_loop():
     findings = findings_from_result(result)
     assert {f.check_id for f in findings} <= set(RULES)
     assert FindingClass.INTERNAL not in {f.finding_class for f in findings}
+
+    # api-stack is prod with a public service: real Checkov names the load
+    # balancer aws_lb.web, so the WAF and access-log checks become decisions.
+    decided = {(f.check_id, f.resource): f.finding_class
+               for f in classify_for_spec(spec, findings) if f.check_id in PUBLIC_PROD_LB}
+    assert decided == {("CKV2_AWS_28", "aws_lb.web"): FindingClass.NEEDS_USER,
+                       ("CKV_AWS_91", "aws_lb.web"): FindingClass.NEEDS_USER}
 
     # The repair loop acts on the database defaults (backups off, no deletion
     # protection); the service's own findings are baseline/needs_user, not auto_fix.

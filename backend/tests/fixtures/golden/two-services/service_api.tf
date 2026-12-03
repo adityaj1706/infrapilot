@@ -153,12 +153,26 @@ resource "aws_vpc_security_group_ingress_rule" "api_svc_from_alb" {
   to_port                      = 3000
 }
 
-# Outbound for image pulls (through the NAT gateway) and reaching the database.
-resource "aws_vpc_security_group_egress_rule" "api_svc_all" {
+# Outbound HTTPS only: image pulls (registry and S3 layers, through the NAT
+# gateway), CloudWatch Logs and other AWS APIs. DNS to the VPC resolver needs
+# no rule: security groups do not filter it.
+resource "aws_vpc_security_group_egress_rule" "api_svc_https" {
   security_group_id = aws_security_group.api_svc.id
-  description       = "Outbound for image pulls and database access"
+  description       = "HTTPS out: image pulls, logs, AWS APIs"
   cidr_ipv4         = "0.0.0.0/0"
-  ip_protocol       = "-1"
+  ip_protocol       = "tcp"
+  from_port         = 443
+  to_port           = 443
+}
+
+# PostgreSQL out, to the orders database only.
+resource "aws_vpc_security_group_egress_rule" "api_svc_to_orders" {
+  security_group_id            = aws_security_group.api_svc.id
+  description                  = "PostgreSQL to the orders database"
+  referenced_security_group_id = aws_security_group.orders_db.id
+  ip_protocol                  = "tcp"
+  from_port                    = 5432
+  to_port                      = 5432
 }
 
 # The orders database security group admits only this service.
