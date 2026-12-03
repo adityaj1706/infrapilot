@@ -48,8 +48,16 @@ def resource_block(hcl: str, rtype: str, name: str) -> str | None:
     return match.group(1) if match else None
 
 
+def data_block(hcl: str, dtype: str, name: str) -> str:
+    match = re.search(rf'^data "{dtype}" "{name}" \{{\n(.*?)^\}}', hcl, re.M | re.S)
+    assert match, f"data {dtype}.{name} not found"
+    return match.group(1)
+
+
 def test_fixture_specs_exist():
-    assert [p.stem for p in SPECS] == ["base-network", "shop-data", "site-assets"]
+    assert [p.stem for p in SPECS] == [
+        "api-stack", "base-network", "internal-api", "shop-data", "site-assets", "two-services"
+    ]
 
 
 @pytest.mark.parametrize("spec_path", SPECS, ids=lambda p: p.stem)
@@ -61,7 +69,8 @@ def test_golden_files(spec_path):
         for old in golden_dir.glob("*.tf"):
             old.unlink()
         for name, content in files.items():
-            (golden_dir / name).write_text(content)
+            # Force LF so goldens are byte-identical across OSes (CI runs on Linux).
+            (golden_dir / name).write_text(content, newline="\n")
     expected = {p.name: p.read_text() for p in golden_dir.glob("*.tf")}
     assert sorted(files) == sorted(expected)
     for name, content in files.items():
@@ -83,8 +92,31 @@ def test_file_names_come_from_fixed_set_and_components_only_when_present():
     assert list(without) == ["versions.tf", "providers.tf", "network.tf", "outputs.tf"]
     with_bucket = render(spec_with_buckets({"name": "data"}))
     assert list(with_bucket) == ["versions.tf", "providers.tf", "network.tf", "storage.tf", "outputs.tf"]
+    # variables.tf and service_<name>.tf appear only when there is a service.
     both = render(spec_with_db({"name": "main"}, buckets=[{"name": "data"}]))
-    assert list(both) == list(renderer.OUTPUT_FILES)
+    assert list(both) == [
+        "versions.tf", "providers.tf", "network.tf", "database.tf", "storage.tf", "outputs.tf"
+    ]
+    assert "variables.tf" not in both
+
+
+def spec_with_service(service: dict, **over) -> InfraSpec:
+    data = {"name": "demo", "network": {"nat_gateway": "single"}, "services": [service]}
+    data.update(over)
+    return InfraSpec.model_validate(data)
+
+
+def test_service_files_are_named_per_service_and_ordered():
+    files = render(spec_with_service({"name": "api"}))
+    assert list(files) == [
+        "versions.tf", "providers.tf", "variables.tf", "network.tf", "service_api.tf", "outputs.tf"
+    ]
+    # One file per service, each named service_<name>.tf; names come from the spec.
+    two = render(InfraSpec.model_validate({
+        "name": "demo", "network": {"nat_gateway": "single"},
+        "services": [{"name": "api"}, {"name": "web-ui"}],
+    }))
+    assert "service_api.tf" in two and "service_web-ui.tf" in two
 
 
 def test_public_access_block_matches_public_read():
@@ -141,10 +173,158 @@ def test_bucket_prefix_long_names_fit_and_stay_distinct():
     assert a != b
 
 
-def test_service_template_not_implemented():
-    spec = InfraSpec.model_validate({"name": "demo", "services": [{"name": "api"}]})
-    with pytest.raises(NotImplementedError):
-        render(spec)
+# --- service.tf ----------------------------------------------------------
+
+
+def service_file(service: dict, **over) -> str:
+    files = render(spec_with_service(service, **over))
+    return files[f"service_{service['name']}.tf"]
+
+
+def test_variables_only_with_services_and_name_the_image_and_cert():
+    assert "variables.tf" not in render(spec_with_buckets({"name": "data"}))
+    variables = render(spec_with_service({"name": "api"}))["variables.tf"]
+    assert 'variable "api_image"' in variables
+    assert 'variable "api_certificate_arn"' in variables
+    assert "default     = null" in variables  # the certificate is optional
+    # A hyphenated service name becomes a valid Terraform identifier.
+    hyphen = render(spec_with_service({"name": "web-ui"}))["variables.tf"]
+    assert 'variable "web_ui_image"' in hyphen
+
+
+def test_public_service_gets_an_internet_facing_alb():
+    hcl = service_file({"name": "api", "public": True})
+    alb = resource_block(hcl, "aws_lb", "api")
+    assert arg(alb, "internal") == "false"
+    assert arg(alb, "subnets") == "aws_subnet.public[*].id"
+    ingress = resource_block(hcl, "aws_vpc_security_group_ingress_rule", "api_alb_http")
+    assert arg(ingress, "cidr_ipv4") == '"0.0.0.0/0"'
+
+
+def test_internal_service_gets_an_internal_alb_closed_to_the_internet():
+    hcl = service_file({"name": "api", "public": False})
+    alb = resource_block(hcl, "aws_lb", "api")
+    assert arg(alb, "internal") == "true"
+    assert arg(alb, "subnets") == "aws_subnet.private[*].id"
+    # failing-input guard: an internal ALB never admits 0.0.0.0/0.
+    assert "0.0.0.0/0" not in resource_block(hcl, "aws_vpc_security_group_ingress_rule", "api_alb_http")
+
+
+def test_tasks_run_in_private_subnets_without_a_public_ip():
+    hcl = service_file({"name": "api", "public": True})
+    svc = resource_block(hcl, "aws_ecs_service", "api")
+    netcfg = re.search(r"network_configuration \{(.*?)\}", svc, re.S).group(1)
+    assert "aws_subnet.private[*].id" in netcfg
+    assert re.search(r"assign_public_ip\s+= false", netcfg)
+
+
+def test_autoscaling_wires_min_max_and_target_cpu():
+    hcl = service_file({"name": "api", "autoscaling": {"min": 2, "max": 7, "target_cpu": 45}})
+    target = resource_block(hcl, "aws_appautoscaling_target", "api")
+    assert arg(target, "min_capacity") == "2" and arg(target, "max_capacity") == "7"
+    assert arg(resource_block(hcl, "aws_ecs_service", "api"), "desired_count") == "2"
+    policy = resource_block(hcl, "aws_appautoscaling_policy", "api_cpu")
+    assert "ECSServiceAverageCPUUtilization" in policy
+    assert re.search(r"target_value\s+= 45", policy)
+
+
+def test_container_image_and_cpu_memory_come_from_the_spec():
+    hcl = service_file({"name": "api", "cpu": 512, "memory": 1024, "port": 8080})
+    task = resource_block(hcl, "aws_ecs_task_definition", "api")
+    assert arg(task, "cpu") == '"512"' and arg(task, "memory") == '"1024"'
+    assert "var.api_image" in task
+    assert '"containerPort": 8080' in task or "containerPort = 8080" in task
+
+
+def test_certificate_adds_https_and_turns_http_into_a_redirect():
+    hcl = service_file({"name": "api"})
+    https = resource_block(hcl, "aws_lb_listener", "api_https")
+    assert https is not None
+    assert "var.api_certificate_arn == null ? 0 : 1" in https  # no cert -> no HTTPS listener
+    # One HTTP listener: it forwards with no certificate and only redirects with one.
+    http = resource_block(hcl, "aws_lb_listener", "api_http")
+    assert arg(http, "protocol") == '"HTTP"'
+    forward, redirect = http.split('dynamic "default_action"')[1:]
+    assert "var.api_certificate_arn == null ? [1] : []" in forward
+    assert "aws_lb_target_group.api.arn" in forward
+    assert "var.api_certificate_arn == null ? [] : [1]" in redirect
+    assert '"HTTPS"' in redirect and '"HTTP_301"' in redirect and "target_group" not in redirect
+    # The service waits for whichever listener forwards to it.
+    service = resource_block(hcl, "aws_ecs_service", "api")
+    assert "aws_lb_listener.api_http, aws_lb_listener.api_https" in service
+
+
+def test_database_security_group_admits_only_the_service():
+    files = render(InfraSpec.model_validate({
+        "name": "demo", "network": {"nat_gateway": "single"},
+        "services": [{"name": "api"}], "databases": [{"name": "main"}],
+    }))
+    rule = resource_block(files["service_api.tf"], "aws_vpc_security_group_ingress_rule", "api_to_main")
+    assert arg(rule, "security_group_id") == "aws_security_group.main_db.id"
+    assert arg(rule, "referenced_security_group_id") == "aws_security_group.api_svc.id"
+    assert arg(rule, "from_port") == "5432" and arg(rule, "to_port") == "5432"
+    # No ingress rule to the database without a service (the database.tf stays closed).
+    db_only = render(spec_with_db({"name": "main"}))
+    assert 'resource "aws_vpc_security_group_ingress_rule"' not in db_only.get("database.tf", "")
+    assert not any(k.startswith("service_") for k in db_only)
+
+
+@pytest.mark.parametrize(
+    ("mode", "present", "absent"),
+    [
+        ("read", ["s3:GetObject", "s3:ListBucket"], ["s3:PutObject", "s3:DeleteObject"]),
+        ("read_write", ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket"], []),
+    ],
+)
+def test_grant_becomes_least_privilege_iam_on_the_task_role(mode, present, absent):
+    files = render(InfraSpec.model_validate({
+        "name": "demo", "network": {"nat_gateway": "single"},
+        "services": [{"name": "api"}], "buckets": [{"name": "data"}],
+        "grants": [{"service": "api", "bucket": "data", "mode": mode}],
+    }))
+    hcl = files["service_api.tf"]
+    # The grant policy attaches to the task role, not the execution role.
+    pol = resource_block(hcl, "aws_iam_role_policy", "api_grant_data")
+    assert arg(pol, "role") == "aws_iam_role.api_task.id"
+    body = hcl[hcl.index("api_grant_data"):]
+    for action in present:
+        assert action in body, action
+    for action in absent:
+        assert action not in body, action
+    # The grant is scoped to the bucket's ARN, not "*".
+    assert "aws_s3_bucket.data.arn" in body
+
+
+def test_two_services_each_reach_the_database_and_only_their_own_grants():
+    files = render(load(FIXTURES / "specs" / "two-services.json"))
+    api, worker = files["service_api.tf"], files["service_worker.tf"]
+    # The one database admits each service through its own rule.
+    for name, hcl in (("api", api), ("worker", worker)):
+        rule = resource_block(hcl, "aws_vpc_security_group_ingress_rule", f"{name}_to_orders")
+        assert arg(rule, "referenced_security_group_id") == f"aws_security_group.{name}_svc.id"
+    # Grants attach to their own service's task role only.
+    assert "aws_s3_bucket.reports" not in api  # api has no grant on reports
+    reports = resource_block(worker, "aws_iam_role_policy", "worker_grant_reports")
+    assert arg(reports, "role") == "aws_iam_role.worker_task.id"
+    assert "s3:PutObject" not in data_block(worker, "aws_iam_policy_document", "worker_grant_uploads")
+    assert "s3:PutObject" in data_block(worker, "aws_iam_policy_document", "worker_grant_reports")
+    # Separate load balancers, variables and outputs; names do not collide.
+    for name in ("api", "worker"):
+        assert f'variable "{name}_image"' in files["variables.tf"]
+    assert "service_api_alb_dns_name" in files["outputs.tf"]
+    assert "service_worker_alb_dns_name" in files["outputs.tf"]
+
+
+def test_no_grant_policy_without_a_grant():
+    hcl = render(InfraSpec.model_validate({
+        "name": "demo", "network": {"nat_gateway": "single"},
+        "services": [{"name": "api"}], "buckets": [{"name": "data"}],
+    }))["service_api.tf"]
+    # The inline grant policy and its policy document are absent (the execution
+    # role's managed-policy attachment is a different resource type).
+    assert 'resource "aws_iam_role_policy"' not in hcl
+    assert "aws_iam_policy_document" in hcl  # the assume-role doc is still there
+    assert "_grant_" not in hcl
 
 
 def test_environment_fails_on_undefined_variable():
@@ -299,3 +479,24 @@ def test_edge_case_names_render_within_aws_limits(project, component):
         if rtype == "aws_security_group":
             assert value.startswith("infrapilot-")
     assert seen == set(AWS_NAME_LIMITS)
+
+
+# ALB/target-group names cap at 32, IAM role names at 64; a name may not start
+# with the AWS-reserved "internal-" prefix. ELB_NAME also forbids "--".
+ELB_NAME = re.compile(r"[a-zA-Z0-9]+(-[a-zA-Z0-9]+)*")
+
+
+@pytest.mark.parametrize("project", EDGE_NAMES)
+@pytest.mark.parametrize("service", EDGE_NAMES)
+def test_service_names_render_within_aws_limits(project, service):
+    hcl = render(spec_with_service({"name": service}, name=project, environment="staging"))[
+        f"service_{service}.tf"
+    ]
+    lb_name = arg(resource_block(hcl, "aws_lb", service), "name").strip('"')
+    tg_name = arg(resource_block(hcl, "aws_lb_target_group", service), "name").strip('"')
+    for name in (lb_name, tg_name):
+        assert len(name) <= 32, name
+        assert ELB_NAME.fullmatch(name) and not name.startswith("internal-"), name
+    for role in (f"{service}_exec", f"{service}_task"):
+        rname = arg(resource_block(hcl, "aws_iam_role", role), "name").strip('"')
+        assert len(rname) <= 64 and RDS_NAME.fullmatch(rname), rname

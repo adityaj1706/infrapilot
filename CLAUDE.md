@@ -101,7 +101,8 @@ Vitest for pure logic in `src/lib/`; no Playwright yet. Types come from OpenAPI.
 Worker (`python -m app.runs.worker`, `python -m app.runs.enqueue --prompt`):
 PARSING calls the LLM (`app/spec/parser.py`, `app/integrations/llm.py`; Gemini,
 or `LLM_PROVIDER=fake` for the fixed `DEMO_SPEC`); unsupported-only prompts end
-REJECTED. Specs with services fail in GENERATING (no service template yet).
+REJECTED. Services render `service_<name>.tf` (ECS Fargate, ALB, autoscaling, task
+role with least-privilege grants) and `variables.tf` (image, optional certificate).
 VALIDATING stores classified findings on the attempt (`app/findings/normalise.py`,
 `rules.py`: every check firing on the templates has a rule; an unknown check is
 `llm_fix`; an unreadable report fails the run). Any `auto_fix` finding goes to

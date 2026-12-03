@@ -9,6 +9,12 @@ output "public_subnet_ids" {
 output "private_subnet_ids" {
   value = aws_subnet.private[*].id
 }
+{% for s in services %}
+
+output "service_{{ s.svc.name | replace("-", "_") }}_alb_dns_name" {
+  value = aws_lb.{{ s.svc.name }}.dns_name
+}
+{% endfor %}
 {% for b in buckets %}
 
 output "bucket_{{ b.name | replace("-", "_") }}_name" {

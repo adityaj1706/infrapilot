@@ -100,10 +100,13 @@ cd backend && .venv/bin/python -m app.runs.worker &
 .venv/bin/python -m app.runs.enqueue --prompt "a private bucket called release-artifacts and a Postgres database"
 ```
 
-- Supported today: S3 buckets and one PostgreSQL database (plus the network).
-  The parser also understands API/service requests, but **the service template
-  does not exist yet**, so such runs fail in GENERATING with "API/service
-  components are not supported yet; buckets and PostgreSQL databases are".
+- Supported today: up to 2 ECS Fargate services (each behind its own
+  Application Load Balancer, with CPU autoscaling), one PostgreSQL database and
+  up to 3 S3 buckets, plus the network. A service needs the NAT gateway, and
+  `grants` give it read or read-write access to a bucket. The container image
+  and an optional ACM certificate are Terraform variables you set at apply
+  time: without a certificate the load balancer serves HTTP only; with one it
+  adds HTTPS and port 80 redirects to it.
 - Anything else (other clouds, caches, queues, Kubernetes, ...) is listed as
   unsupported. If nothing in the prompt is supported, the run ends REJECTED
   with the reasons.

@@ -1,0 +1,17 @@
+{
+  "name": "internal-api",
+  "region": "eu-west-1",
+  "environment": "staging",
+  "network": {"nat_gateway": "single"},
+  "services": [
+    {
+      "name": "worker",
+      "port": 8080,
+      "cpu": 256,
+      "memory": 512,
+      "public": false,
+      "autoscaling": {"min": 1, "max": 3, "target_cpu": 70}
+    }
+  ],
+  "explicit": ["/services/0/public"]
+}

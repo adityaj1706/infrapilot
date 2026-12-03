@@ -1,0 +1,19 @@
+{% for s in services %}
+{% if not loop.first %}
+
+{% endif %}
+# Container image for service "{{ s.svc.name }}". The runtime is not
+# infrastructure, so the image is supplied at apply time, not by the spec.
+variable "{{ s.ident }}_image" {
+  type        = string
+  description = "Container image (repository:tag or digest) for the {{ s.svc.name }} service."
+}
+
+# Optional ACM certificate ARN for an HTTPS listener on the {{ s.svc.name }}
+# load balancer. Leave null for HTTP only; set it to add a :443 listener.
+variable "{{ s.ident }}_certificate_arn" {
+  type        = string
+  description = "ACM certificate ARN for the {{ s.svc.name }} HTTPS listener, or null for HTTP only."
+  default     = null
+}
+{% endfor %}

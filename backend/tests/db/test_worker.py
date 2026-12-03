@@ -309,7 +309,7 @@ def test_llm_failures_end_failed_with_class(committed_engine, script, cls):
     assert status_events(eng, run_id) == [("QUEUED", "PARSING"), ("PARSING", "FAILED")]
 
 
-def test_unsupported_spec_fails_in_generating(committed_engine):
+def test_service_spec_generates_and_reaches_ready(committed_engine):
     eng = committed_engine
     run_id = new_run(eng)
     spec = InfraSpec.model_validate({**DEMO_SPEC, "network": {"nat_gateway": "single"},
@@ -317,10 +317,11 @@ def test_unsupported_spec_fails_in_generating(committed_engine):
     sandbox = FakeSandbox()
     make_worker(eng, parse=lambda prompt: spec, sandbox=sandbox).run_once()
     run = get_run(eng, run_id)
-    assert run.status == "FAILED" and run.error["state"] == "GENERATING"
-    assert run.error["class"] == "unsupported"
-    assert run.error["message"].startswith("API/service components are not supported yet")
-    assert count(eng, artifacts, run_id) == 0 and sandbox.calls == []
+    assert run.status == S.READY.value
+    paths = {p for (p,) in _paths(eng, run_id)}
+    assert {"service_api.tf", "variables.tf"} <= paths  # the service template was rendered
+    files = sandbox.calls[0][0]
+    assert "service_api.tf" in files  # and handed to the sandbox for validation
 
 
 def test_injected_parse_spec_is_used(committed_engine):

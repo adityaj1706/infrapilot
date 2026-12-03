@@ -56,9 +56,8 @@ DEMO_SPEC: dict[str, Any] = {
 }
 
 
-SUPPORTED_SUMMARY = "Supported: S3 buckets and one PostgreSQL database (AWS)."
-SERVICES_NOT_YET = ("API/service components are not supported yet; buckets and PostgreSQL "
-                    "databases are. Remove the service from the request and try again.")
+SUPPORTED_SUMMARY = ("Supported: ECS Fargate services, one PostgreSQL database and "
+                     "S3 buckets (AWS).")
 
 
 def parse_stub(prompt: str) -> InfraSpec:
@@ -135,8 +134,6 @@ def generating(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
     if run.spec is None:
         raise RuntimeError("run has no spec in GENERATING")
     spec = InfraSpec.model_validate(run.spec)
-    if spec.services:  # no service template yet; say so plainly instead of a renderer error
-        return Outcome(S.FAILED, error=error(S.GENERATING, "unsupported", SERVICES_NOT_YET))
     files = render(spec)
     # A fresh GENERATING renders the next attempt; a repair reaches here with
     # run.spec already patched (REPAIRING set it), so each repair is one more

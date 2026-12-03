@@ -149,10 +149,7 @@ def summarise(result: SandboxResult) -> int:
 
 def generate(spec_path: Path, out: Path) -> int:
     spec = load_spec(spec_path)
-    try:
-        files = render(spec)  # before touching the disk
-    except NotImplementedError as exc:
-        raise BadInput(f"unsupported component in {spec_path}: {exc}") from exc
+    files = render(spec)  # before touching the disk
     try:
         check_out_dir(out)
         out.mkdir(parents=True, exist_ok=True)

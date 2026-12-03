@@ -4,7 +4,7 @@ import { Link, useNavigate } from "react-router";
 import { ApiError, api } from "../api/client";
 import { StatusBadge } from "../components/StatusBadge";
 
-// Buckets and PostgreSQL only: specs with services fail in GENERATING until the service template exists.
+// The Task 10 demo prompts. Services are supported too (Task 13).
 export const EXAMPLE_PROMPTS = [
   "A private S3 bucket called release-artifacts, and a Postgres 16 database called orders on db.t4g.small with 50 GB of storage.",
   "Two buckets for the staging environment: uploads, and public-docs which is publicly readable.",
