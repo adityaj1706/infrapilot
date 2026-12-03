@@ -104,8 +104,12 @@ or `LLM_PROVIDER=fake` for the fixed `DEMO_SPEC`); unsupported-only prompts end
 REJECTED. Specs with services fail in GENERATING (no service template yet).
 VALIDATING stores classified findings on the attempt (`app/findings/normalise.py`,
 `rules.py`: every check firing on the templates has a rule; an unknown check is
-`llm_fix`; an unreadable report fails the run). Findings do not change the
-status yet. ESTIMATING is a STUB that records cost as unavailable. No repair loop.
+`llm_fix`; an unreadable report fails the run). Any `auto_fix` finding goes to
+REPAIRING (`app/findings/repair.py`), the one place that applies the user lock
+(locked -> `needs_user`) and decides to stop: `repair_stopped` event with
+`cap` (3 attempts), `no_progress`, `no_patch` or `cycle`. Each applied or
+locked patch writes a `repair` event. No LLM repair (`llm_fix` stays open).
+ESTIMATING is a STUB that records cost as unavailable.
 Sandbox containers carry `infrapilot.sandbox=1` and `infrapilot.run_id` labels;
 nothing removes orphaned containers yet (future: remove only containers whose
 run is finished or stale in the database).

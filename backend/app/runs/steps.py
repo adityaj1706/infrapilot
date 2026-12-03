@@ -24,7 +24,7 @@ from sqlalchemy.dialects.postgresql import insert
 
 from app.findings.models import Finding
 from app.findings.normalise import NormaliseError, findings_from_result
-from app.findings.repair import auto_fixable, next_after_repair, plan_repair
+from app.findings.repair import auto_fixable, plan_repair, stop_reason
 from app.models.tables import Artifact, Run, RunAttempt, RunEvent
 from app.runs.states import MAX_REPAIR_ATTEMPTS, RunStatus
 from app.sandbox import outcome as sandbox_outcome
@@ -204,12 +204,15 @@ def validating(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
     tool_results = result.model_dump(mode="json", by_alias=True) if result else None
     attempt_no = run.attempt_count
 
-    # Repair only when a rule can act and the attempt cap allows it. The gate is
+    # Any auto_fix finding goes through REPAIRING, even at the attempt cap:
+    # REPAIRING is the one place that applies the user lock (a locked finding
+    # becomes needs_user) and decides whether to stop, so the stored findings
+    # of every attempt that had one are classified the same way. The gate is
     # auto_fix, not models.fixable: llm_fix has no P0 repairer, so a run with
     # only llm_fix (or clean) goes straight to ESTIMATING (blueprint 5).
     if err:
         next_status = S.FAILED
-    elif auto_fixable(finding_objs) and attempt_no < MAX_REPAIR_ATTEMPTS:
+    elif auto_fixable(finding_objs):
         next_status = S.REPAIRING
     else:
         next_status = S.ESTIMATING
@@ -258,8 +261,12 @@ def repairing(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
 
     plan = plan_repair(spec, cur)
     new_hash = plan.spec.spec_hash()
-    go = next_after_repair(prev_findings=prev, cur_findings=cur, applied=plan.applied,
-                           new_hash=new_hash, seen_hashes=frozenset(seen))
+    # prev was stored by the previous REPAIRING, after its plan_repair; compare it
+    # with this plan's findings so a locked finding is needs_user on both sides.
+    reason = stop_reason(attempt_no=attempt_no, max_attempts=MAX_REPAIR_ATTEMPTS,
+                         prev_findings=prev, cur_findings=plan.findings, applied=plan.applied,
+                         new_hash=new_hash, seen_hashes=frozenset(seen))
+    go = reason is None
 
     locked = [r for r in plan.rejected if r.why == "locked_by_user"]
     spec_data = run.spec
@@ -283,6 +290,9 @@ def repairing(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
         ).values(findings=stored_findings, patches=stored_patches))
         for payload in events_payloads:
             c.execute(plain_insert(events).values(run_id=run.id, type="repair", payload=payload))
+        if reason is not None:  # why the loop ended, for the timeline
+            c.execute(plain_insert(events).values(
+                run_id=run.id, type="repair_stopped", payload={"attempt": attempt_no, "reason": reason}))
         if go:
             _set_run(c, run.id, spec=plan.spec.model_dump(mode="json"))
 
