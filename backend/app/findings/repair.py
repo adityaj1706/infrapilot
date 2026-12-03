@@ -21,7 +21,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from app.findings.models import Finding, FindingClass, made_progress
+from app.findings.models import Finding, FindingClass
 from app.findings.rules import classify
 from app.spec.models import InfraSpec
 from app.spec.patches import Patch, Rejected, apply_patches
@@ -132,23 +132,32 @@ def plan_repair(spec: InfraSpec, findings: list[Finding]) -> RepairPlan:
                       findings=new_findings)
 
 
-def next_after_repair(
+StopReason = Literal["cap", "no_progress", "no_patch", "cycle"]
+
+
+def stop_reason(
     *,
+    attempt_no: int,
+    max_attempts: int,
     prev_findings: list[Finding] | None,
     cur_findings: list[Finding],
     applied: list[Patch],
     new_hash: str,
     seen_hashes: frozenset[str] | set[str],
-) -> bool:
-    """True to keep repairing (REPAIRING -> GENERATING), False to stop (-> ESTIMATING).
+) -> StopReason | None:
+    """None to keep repairing (REPAIRING -> GENERATING), else why to stop (-> ESTIMATING).
 
-    Stop when the last repair cycle did not reduce the fixable count, when no
-    patch was accepted, or when the patched spec was already tried (a cycle).
+    Both finding lists must already be through `plan_repair` (a locked finding is
+    needs_user in each), so progress compares like with like. Progress counts
+    `auto_fixable` findings only: with no LLM repairer in P0, `llm_fix` findings
+    can never drop, and counting them would only hide real progress.
     """
-    if prev_findings is not None and not made_progress(prev_findings, cur_findings):
-        return False
+    if attempt_no >= max_attempts:
+        return "cap"
+    if prev_findings is not None and not len(auto_fixable(cur_findings)) < len(auto_fixable(prev_findings)):
+        return "no_progress"
     if not applied:
-        return False
+        return "no_patch"
     if new_hash in seen_hashes:
-        return False
-    return True
+        return "cycle"
+    return None

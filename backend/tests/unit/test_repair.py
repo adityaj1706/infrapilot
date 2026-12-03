@@ -10,8 +10,8 @@ from app.findings.models import FindingClass as C
 from app.findings.repair import (
     AUTO_FIX,
     auto_fixable,
-    next_after_repair,
     plan_repair,
+    stop_reason,
 )
 from app.findings.rules import RULES
 from app.runs.states import IllegalTransition, assert_transition
@@ -104,29 +104,46 @@ def test_auto_fixable_excludes_llm_fix_and_user_findings():
 PATCH = ["a non-empty applied list"]
 
 
+def stop(prev=None, cur=None, applied=PATCH, new_hash="h2", seen=frozenset({"h1"}), attempt_no=1):
+    return stop_reason(attempt_no=attempt_no, max_attempts=3, prev_findings=prev,
+                       cur_findings=cur if cur is not None else [finding("CKV_AWS_19")],
+                       applied=applied, new_hash=new_hash, seen_hashes=seen)
+
+
 def test_continues_on_progress():
-    assert next_after_repair(prev_findings=None, cur_findings=[finding("CKV_AWS_19")],
-                             applied=PATCH, new_hash="h2", seen_hashes=frozenset({"h1"}))
+    assert stop() is None
 
 
 def test_repeated_spec_hash_stops():
-    assert not next_after_repair(prev_findings=None, cur_findings=[finding("CKV_AWS_19")],
-                                 applied=PATCH, new_hash="h1", seen_hashes=frozenset({"h1"}))
+    assert stop(new_hash="h1") == "cycle"
 
 
 def test_no_accepted_patch_stops():
-    assert not next_after_repair(prev_findings=None, cur_findings=[finding("CKV_AWS_19")],
-                                 applied=[], new_hash="h2", seen_hashes=frozenset())
+    assert stop(applied=[], seen=frozenset()) == "no_patch"
+
+
+def test_attempt_cap_stops_even_with_a_patch():
+    assert stop(attempt_no=2) is None
+    assert stop(attempt_no=3) == "cap"
 
 
 def test_fixable_count_not_dropping_stops():
     prev = [finding("CKV_AWS_19"), finding("CKV_AWS_21")]
     # same fixable count as prev: no progress, so stop even with a fresh patch
-    assert not next_after_repair(prev_findings=prev, cur_findings=list(prev), applied=PATCH,
-                                 new_hash="h2", seen_hashes=frozenset())
+    assert stop(prev=prev, cur=list(prev)) == "no_progress"
     # failing input: a real drop keeps the loop going
-    assert next_after_repair(prev_findings=prev, cur_findings=[finding("CKV_AWS_19")],
-                             applied=PATCH, new_hash="h2", seen_hashes=frozenset())
+    assert stop(prev=prev, cur=[finding("CKV_AWS_19")]) is None
+
+
+def test_progress_ignores_user_decisions_and_llm_fix():
+    locked = finding("CKV_AWS_53", "aws_s3_bucket_public_access_block.assets", C.NEEDS_USER)
+    open_llm = finding("CKV_AWS_999", cls=C.LLM_FIX)
+    prev = [locked, open_llm, finding("CKV_AWS_19"), finding("CKV_AWS_21")]
+    # 2 -> 1 auto_fix is progress, whatever else stays open
+    assert stop(prev=prev, cur=[locked, open_llm, finding("CKV_AWS_21")]) is None
+    # an llm_fix finding appearing is not a reason to keep going or to stop
+    assert stop(prev=prev, cur=[locked, open_llm, open_llm, finding("CKV_AWS_19"),
+                               finding("CKV_AWS_21")]) == "no_progress"
 
 
 # --- illegal transition -------------------------------------------------------
