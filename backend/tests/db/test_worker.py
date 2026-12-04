@@ -9,13 +9,16 @@ import json
 import threading
 import time
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 
 import docker.errors
 import pytest
+import requests
 from sqlalchemy import create_engine, func, select, text, update
 from sqlalchemy.exc import OperationalError
 
+from app.integrations.infracost import InfracostError, files_hash, parse_output
 from app.integrations.llm import FakeLLMClient, LLMTransientError
 from app.models.tables import Artifact, Project, Run, RunAttempt, RunEvent, User
 from app.runs.enqueue import enqueue
@@ -40,7 +43,7 @@ CHECKOV_OK = json.dumps({
 })
 HAPPY_EVENTS = [("QUEUED", "PARSING"), ("parsed",), ("PARSING", "GENERATING"),
                 ("GENERATING", "VALIDATING"),
-                ("VALIDATING", "ESTIMATING"), ("ESTIMATING", "READY")]
+                ("VALIDATING", "ESTIMATING"), ("cost",), ("ESTIMATING", "READY")]
 
 
 def _step(name, code=0, stdout="", timed_out=False):
@@ -121,7 +124,9 @@ def test_run_reaches_ready_with_one_attempt_and_its_files(committed_engine):
     run = get_run(eng, run_id)
     assert run.status == "READY"
     assert run.spec == parse_stub("").model_dump(mode="json")
-    assert run.attempt_count == 1 and run.cost is None and run.cost_source == "unavailable"
+    assert run.attempt_count == 1 and run.cost_source == "unavailable"  # no estimator: no key
+    assert run.cost == {"source": "unavailable", "reason": "no_api_key",
+                        "message": "INFRACOST_API_KEY is not set"}
     assert run.locked_by is None and run.heartbeat_at is None and run.error is None
     assert status_events(eng, run_id) == HAPPY_EVENTS
     with eng.connect() as conn:
@@ -696,7 +701,7 @@ def test_insecure_defaults_are_repaired_in_the_timeline(committed_engine):
     assert status_events(eng, run_id) == [
         ("QUEUED", "PARSING"), ("parsed",), ("PARSING", "GENERATING"), ("GENERATING", "VALIDATING"),
         ("VALIDATING", "REPAIRING"), ("repair",), ("REPAIRING", "GENERATING"),
-        ("GENERATING", "VALIDATING"), ("VALIDATING", "ESTIMATING"), ("ESTIMATING", "READY"),
+        ("GENERATING", "VALIDATING"), ("VALIDATING", "ESTIMATING"), ("cost",), ("ESTIMATING", "READY"),
     ]
     assert attempt_row(eng, run_id, 1).patches == [{
         "attempt": 1, "path": "/buckets/0/versioning", "from": False, "to": True,
@@ -850,3 +855,123 @@ def test_validating_classifies_by_environment(committed_engine, environment, exp
     assert run.status == "READY"
     assert [(f["check_id"], f["finding_class"]) for f in attempt_findings(eng, run_id)] == [
         ("CKV2_AWS_28", expected)]
+
+
+# --- Task 15: cost estimate ----------------------------------------------------------------
+
+RECORDED_REPORT = (Path(__file__).resolve().parents[1] / "fixtures" / "infracost"
+                   / "shop-data.json").read_bytes()
+
+
+class FakeEstimate:
+    """Prices any files with a recorded Infracost report, or raises `outcome`."""
+
+    def __init__(self, outcome: BaseException | None = None):
+        self.outcome = outcome
+        self.calls: list[tuple[dict, str]] = []
+
+    def __call__(self, files, run_id):
+        self.calls.append((files, run_id))
+        if self.outcome is not None:
+            raise self.outcome
+        return parse_output(RECORDED_REPORT, files_hash=files_hash(files), estimated_at=datetime.now(UTC))
+
+
+def cost_events(engine, run_id):
+    with engine.connect() as conn:
+        return conn.scalars(select(events.c.payload).where(
+            events.c.run_id == run_id, events.c.type == "cost")).all()
+
+
+def test_estimate_is_stored_with_a_cost_event(committed_engine):
+    eng = committed_engine
+    run_id = new_run(eng)
+    estimate = FakeEstimate()
+    make_worker(eng, estimate=estimate).run_once()
+    run = get_run(eng, run_id)
+    assert run.status == "READY" and run.cost_source == "infracost"
+    assert run.cost["monthly_total"] == "58.95"
+    assert run.cost["resources"][0]["name"] == "aws_db_instance.orders"
+    assert cost_events(eng, run_id) == [{"source": "infracost", "monthly_total": "58.95",
+                                         "currency": "USD", "cached": False}]
+    files, label_run_id = estimate.calls[0]
+    assert set(files) == DEMO_FILES and label_run_id == str(run_id)  # the stored final files
+    assert run.cost["files_hash"] == files_hash(files)
+
+
+@pytest.mark.parametrize(("outcome", "reason", "message"), [
+    (InfracostError("error", "Infracost exited with code 1: Error: Invalid API Key"), "error",
+     "Infracost exited with code 1: Error: Invalid API Key"),
+    (InfracostError("timeout", "Infracost did not finish within 60 s"), "timeout",
+     "Infracost did not finish within 60 s"),
+    (docker.errors.ImageNotFound("No such image: infrapilot-infracost:dev"), "error",
+     "ImageNotFound: No such image: infrapilot-infracost:dev"),
+    (requests.exceptions.ConnectionError("daemon gone"), "error", "ConnectionError: daemon gone"),
+], ids=["tool-error", "timeout", "image-missing", "docker-down"])
+def test_cost_failure_is_unavailable_and_the_run_still_reaches_ready(committed_engine, outcome, reason,
+                                                                      message):
+    eng = committed_engine
+    run_id = new_run(eng)
+    make_worker(eng, estimate=FakeEstimate(outcome)).run_once()
+    run = get_run(eng, run_id)
+    assert run.status == "READY" and run.error is None
+    assert run.cost_source == "unavailable"
+    assert run.cost == {"source": "unavailable", "reason": reason, "message": message}
+    assert cost_events(eng, run_id) == [run.cost]
+    assert status_events(eng, run_id) == HAPPY_EVENTS
+
+
+def test_a_bug_in_the_estimator_fails_the_run_as_a_worker_error(committed_engine):
+    # Only cost-tool failures are "unavailable"; a programming error is not hidden.
+    eng = committed_engine
+    run_id = new_run(eng)
+    make_worker(eng, estimate=FakeEstimate(KeyError("bug"))).run_once()
+    run = get_run(eng, run_id)
+    assert run.status == "FAILED" and run.error["class"] == "worker_error"
+    assert run.error["state"] == "ESTIMATING"
+
+
+def test_same_files_reuse_a_cached_estimate(committed_engine):
+    eng = committed_engine
+    first, second = new_run(eng), new_run(eng)  # same stub spec, so the same files
+    estimate = FakeEstimate()
+    w = make_worker(eng, estimate=estimate)
+    w.run_once()
+    w.run_once()
+    assert len(estimate.calls) == 1
+    assert get_run(eng, second).cost == get_run(eng, first).cost
+    assert cost_events(eng, second)[0]["cached"] is True
+
+
+def _age_cost(engine, run_id, **changes):
+    cost = {**get_run(engine, run_id).cost, **changes}
+    set_run(engine, run_id, cost=cost)
+
+
+@pytest.mark.parametrize("changes", [
+    {"estimated_at": "2026-01-01T00:00:00Z"},  # older than the TTL
+    {"infracost_version": "v0.10.1"},  # another CLI version may price differently
+    {"files_hash": "0" * 64},  # different files
+    {"monthly_total": "lots"},  # unreadable: price again rather than fail
+], ids=["expired", "other-version", "other-files", "unreadable"])
+def test_cache_miss_prices_again(committed_engine, changes):
+    eng = committed_engine
+    first = new_run(eng)
+    estimate = FakeEstimate()
+    w = make_worker(eng, estimate=estimate)
+    w.run_once()
+    _age_cost(eng, first, **changes)
+    second = new_run(eng)
+    w.run_once()
+    assert len(estimate.calls) == 2
+    assert cost_events(eng, second)[0]["cached"] is False
+
+
+def test_failures_are_not_cached(committed_engine):
+    eng = committed_engine
+    new_run(eng)
+    make_worker(eng, estimate=FakeEstimate(InfracostError("timeout", "slow"))).run_once()
+    second = new_run(eng)
+    estimate = FakeEstimate()
+    make_worker(eng, estimate=estimate).run_once()
+    assert len(estimate.calls) == 1 and get_run(eng, second).cost_source == "infracost"

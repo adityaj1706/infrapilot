@@ -10,14 +10,17 @@ and (run_id, attempt_no, path), so running it twice never duplicates rows.
 from __future__ import annotations
 
 import hashlib
+import logging
 import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import docker.errors
 import requests
+from pydantic import ValidationError
 from sqlalchemy import Connection, Engine, delete, func, select, update
 from sqlalchemy import insert as plain_insert
 from sqlalchemy.dialects.postgresql import insert
@@ -26,6 +29,13 @@ from app.findings.models import Finding
 from app.findings.normalise import NormaliseError, findings_from_result
 from app.findings.repair import auto_fixable, mark_stopped, plan_repair, stop_reason
 from app.findings.rules import classify_for_spec
+from app.integrations.infracost import (
+    INFRACOST_VERSION,
+    CostEstimate,
+    CostUnavailable,
+    InfracostError,
+    files_hash,
+)
 from app.models.tables import Artifact, Run, RunAttempt, RunEvent
 from app.runs.states import MAX_REPAIR_ATTEMPTS, RunStatus
 from app.sandbox import outcome as sandbox_outcome
@@ -34,6 +44,8 @@ from app.spec.models import InfraSpec, resolve_pointer
 from app.spec.parser import LLMInvalidOutput, LLMUnavailable, Parsed
 from app.spec.secrets import find_secret, secret_message
 from app.terraform.renderer import render
+
+log = logging.getLogger(__name__)
 
 S = RunStatus
 runs = Run.__table__
@@ -47,6 +59,11 @@ MAX_ERROR_MESSAGE = 2000
 # stubs may return a bare InfraSpec, recorded with no model.
 ParseFn = Callable[[str], "InfraSpec | Parsed"]
 SandboxFn = Callable[[dict[str, str], int, str], SandboxResult]
+# (files, run_id) -> estimate; raises InfracostError. None: no key configured.
+EstimateFn = Callable[[dict[str, str], str], CostEstimate]
+
+# A cached estimate is reused for identical files for this long; prices change rarely.
+COST_CACHE_TTL = timedelta(hours=24)
 
 # A fixed spec for tests and LLM_PROVIDER=fake: one private bucket and no NAT
 # gateway, so it renders and validates quickly and offline.
@@ -84,6 +101,7 @@ class StepContext:
     parse: ParseFn
     sandbox: SandboxFn
     sandbox_timeout_s: int
+    estimate: EstimateFn | None = None
     clock: Callable[[], float] = time.monotonic  # for duration_ms only
 
 
@@ -178,16 +196,19 @@ def generating(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
     return Outcome(S.VALIDATING, write)
 
 
-def validating(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
-    # Validate exactly what was stored, not a fresh render. Read in a short
-    # transaction that ends before the sandbox starts.
-    with engine.connect() as conn:
+def _stored_files(engine: Engine, run: RunView) -> dict[str, str]:
+    """The current attempt's files, exactly as stored (not a fresh render)."""
+    with engine.connect() as conn:  # a short read, finished before any container starts
         rows = conn.execute(select(artifacts.c.path, artifacts.c.content).where(
             artifacts.c.run_id == run.id, artifacts.c.attempt_no == run.attempt_count,
         )).all()
     if not rows:
         raise RuntimeError(f"no artifacts for attempt {run.attempt_count}")
-    files = {r.path: r.content for r in rows}
+    return {r.path: r.content for r in rows}
+
+
+def validating(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
+    files = _stored_files(engine, run)
 
     started = ctx.clock()
     result: SandboxResult | None = None
@@ -311,10 +332,57 @@ def repairing(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
     return Outcome(next_status, write)
 
 
+def _cached_estimate(engine: Engine, fhash: str, now: datetime) -> CostEstimate | None:
+    """A recent estimate of the same files by the same CLI version, from any run."""
+    with engine.connect() as conn:
+        found = conn.scalar(
+            select(runs.c.cost).where(
+                runs.c.cost_source == "infracost",
+                runs.c.cost["files_hash"].astext == fhash,
+                runs.c.cost["infracost_version"].astext == INFRACOST_VERSION,
+            ).order_by(runs.c.updated_at.desc()).limit(1)
+        )
+    if found is None:
+        return None
+    try:
+        estimate = CostEstimate.model_validate(found)
+    except ValidationError:  # stored by an older shape: price again instead
+        return None
+    return estimate if now - estimate.estimated_at < COST_CACHE_TTL else None
+
+
 def estimating(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
-    # STUB until the Infracost task: cost is recorded as unavailable.
+    """Price the final attempt's files. Never fails the run: any problem with the
+    cost tool is recorded as "unavailable" and the run goes on to READY."""
+    files = _stored_files(engine, run)
+    cost: CostEstimate | CostUnavailable
+    cached = False
+    if (hit := _cached_estimate(engine, files_hash(files), datetime.now(UTC))) is not None:
+        cost, cached = hit, True
+    elif ctx.estimate is None:
+        cost = CostUnavailable(reason="no_api_key", message="INFRACOST_API_KEY is not set")
+    else:
+        try:
+            cost = ctx.estimate(files, str(run.id))
+        except InfracostError as exc:
+            cost = CostUnavailable(reason=exc.reason, message=str(exc))
+        except (docker.errors.DockerException, requests.exceptions.RequestException) as exc:
+            # e.g. the image was never built (make infracost) or the daemon is down.
+            cost = CostUnavailable(reason="error", message=f"{type(exc).__name__}: {exc}"[:500])
+
+    if isinstance(cost, CostEstimate):
+        payload: dict[str, Any] = {"source": cost.source, "monthly_total": str(cost.monthly_total),
+                                   "currency": cost.currency, "cached": cached}
+    else:
+        payload = {"source": cost.source, "reason": cost.reason, "message": cost.message}
+        # No key is a setting the worker already warned about at startup, not a failure.
+        level = logging.INFO if cost.reason == "no_api_key" else logging.WARNING
+        log.log(level, "cost unavailable: %s", cost.reason, extra={"run_id": run.id, "status": S.ESTIMATING})
+    data = cost.model_dump(mode="json")
+
     def write(c: Connection) -> None:
-        _set_run(c, run.id, cost=None, cost_source="unavailable")
+        _set_run(c, run.id, cost=data, cost_source=cost.source)
+        c.execute(plain_insert(events).values(run_id=run.id, type="cost", payload=payload))
 
     return Outcome(S.READY, write)
 

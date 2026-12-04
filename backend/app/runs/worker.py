@@ -17,6 +17,8 @@ GENERATING) runs in this same process across several commits.
 
 PARSING calls the LLM chosen by LLM_PROVIDER (see app.integrations.llm). With
 LLM_PROVIDER=gemini and no LLM_API_KEY the worker refuses to start.
+ESTIMATING runs Infracost when INFRACOST_API_KEY is set; without it every run
+records "Cost unavailable" and still reaches READY.
 """
 from __future__ import annotations
 
@@ -35,11 +37,13 @@ from sqlalchemy import Connection, Engine, func, insert, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.settings import Settings, get_settings
+from app.integrations.infracost import run_infracost
 from app.integrations.llm import LLMConfigError, make_clients
 from app.models.tables import Run, RunEvent
 from app.runs.states import RunStatus, assert_transition
 from app.runs.steps import (
     HANDLERS,
+    EstimateFn,
     Outcome,
     ParseFn,
     RunView,
@@ -137,6 +141,7 @@ class Worker:
         worker_id: str | None = None,
         sandbox: SandboxFn = run_sandbox,
         sandbox_timeout_s: int = SANDBOX_TIMEOUT_S,
+        estimate: EstimateFn | None = None,  # None: cost unavailable (no key)
         stale_after_s: float = DEFAULT_STALE_AFTER_S,
         heartbeat_s: float = DEFAULT_HEARTBEAT_S,
         idle_s: float = DEFAULT_IDLE_S,
@@ -149,7 +154,8 @@ class Worker:
             raise ValueError("heartbeat interval must be at most a third of the stale threshold")
         self.engine = engine
         self.id = worker_id or make_worker_id()
-        self.ctx = StepContext(parse=parse, sandbox=sandbox, sandbox_timeout_s=sandbox_timeout_s)
+        self.ctx = StepContext(parse=parse, sandbox=sandbox, sandbox_timeout_s=sandbox_timeout_s,
+                               estimate=estimate)
         self.stale_after = timedelta(seconds=stale_after_s)
         self.heartbeat_s = heartbeat_s
         self.idle_s = idle_s
@@ -338,21 +344,33 @@ def make_parse(settings: Settings) -> ParseFn:
                              deadline_s=settings.llm_deadline_s)
 
 
+def make_estimate(settings: Settings) -> EstimateFn | None:
+    """Infracost bound to the key, or None when no key is configured."""
+    key = settings.infracost_api_key
+    if key is None or not key.get_secret_value().strip():
+        return None
+    return functools.partial(run_infracost, api_key=key)
+
+
 def main(argv: list[str] | None = None) -> int:
     from app.core.db import make_engine
     from app.core.logging import configure_logging
 
     args = build_parser().parse_args(argv)
     configure_logging()
+    settings = get_settings()
     try:
-        parse = make_parse(get_settings())
+        parse = make_parse(settings)
     except LLMConfigError as exc:
         log.error("cannot start: %s", exc)
         return 2
+    estimate = make_estimate(settings)
+    if estimate is None:
+        log.warning("INFRACOST_API_KEY not set: runs will show \"Cost unavailable\"")
     engine = make_engine()
     try:
-        worker = Worker(engine, parse=parse, stale_after_s=args.stale_after, heartbeat_s=args.heartbeat,
-                        idle_s=args.idle, max_recoveries=args.max_recoveries)
+        worker = Worker(engine, parse=parse, estimate=estimate, stale_after_s=args.stale_after,
+                        heartbeat_s=args.heartbeat, idle_s=args.idle, max_recoveries=args.max_recoveries)
         worker.run_forever(threading.Event())
     except ValueError as exc:
         log.error("bad configuration: %s", exc)

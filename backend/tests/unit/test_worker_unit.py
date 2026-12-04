@@ -208,11 +208,16 @@ def test_cli_flags_reach_the_worker(monkeypatch):
     monkeypatch.setattr(worker_mod, "Worker", FakeWorker)
     monkeypatch.setattr(worker_mod, "get_settings", lambda: None)  # no DATABASE_URL in CI's unit job
     monkeypatch.setattr(worker_mod, "make_parse", lambda settings: parse)
+
+    def estimate(files, run_id):
+        raise AssertionError("not called")
+
+    monkeypatch.setattr(worker_mod, "make_estimate", lambda settings: estimate)
     monkeypatch.setattr("app.core.db.make_engine", lambda: FakeEngine())
     assert worker_mod.main(["--stale-after", "3", "--heartbeat", "1", "--idle", "0.5",
                             "--max-recoveries", "2"]) == 0
-    assert seen == {"parse": parse, "stale_after_s": 3.0, "heartbeat_s": 1.0, "idle_s": 0.5,
-                    "max_recoveries": 2}
+    assert seen == {"parse": parse, "estimate": estimate, "stale_after_s": 3.0, "heartbeat_s": 1.0,
+                    "idle_s": 0.5, "max_recoveries": 2}
 
 
 @pytest.mark.parametrize("key", [None, "", "   "])
