@@ -56,6 +56,22 @@ describe("formatEvent", () => {
     expect(e.tone).toBe("muted");
   });
 
+  it("formats a cost estimate with the monthly total and marks a cached one", () => {
+    expect(formatEvent(ev("cost", { source: "infracost", monthly_total: "122.8221", currency: "USD", cached: false })))
+      .toEqual({ title: "Estimated $122.82/month", detail: "Infracost, list prices", tone: "ok" });
+    expect(formatEvent(ev("cost", { source: "infracost", monthly_total: "58.95", currency: "USD", cached: true }))
+      .detail).toBe("Infracost, list prices (cached)");
+  });
+
+  it("formats an unavailable cost with its reason", () => {
+    expect(formatEvent(ev("cost", { source: "unavailable", reason: "timeout", message: "Infracost did not finish within 60 s" })))
+      .toEqual({ title: "Cost unavailable", detail: "Infracost did not finish within 60 s", tone: "muted" });
+  });
+
+  it("falls back to the raw payload for a cost event it cannot read", () => {
+    expect(formatEvent(ev("cost", { source: "infracost" })).title).toBe("cost");
+  });
+
   it("formats repair_stopped with the reason in plain words", () => {
     expect(formatEvent(ev("repair_stopped", { attempt: 3, reason: "cap" })))
       .toEqual({ title: "Repair stopped: attempt limit reached", detail: "after attempt 3", tone: "muted" });

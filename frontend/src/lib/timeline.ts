@@ -1,4 +1,5 @@
 import type { components } from "../api/schema";
+import { formatMoney } from "./cost";
 import { describePath, patchChange, patchSentence, stopReasonWords } from "./repairWords";
 import { type Tone, isRunStatus, statusBadge } from "./status";
 
@@ -82,6 +83,17 @@ export function formatEvent(event: RunEvent, spec?: Record<string, unknown> | nu
         detail: `after attempt ${num(p, "attempt")}`,
         tone: "muted",
       };
+    case "cost": {
+      const source = str(p, "source");
+      const total = str(p, "monthly_total");
+      if (source === "infracost" && total !== null) {
+        const cached = p.cached === true ? " (cached)" : "";
+        return { title: `Estimated ${formatMoney(total, str(p, "currency") ?? "USD")}/month`,
+                 detail: `Infracost, list prices${cached}`, tone: "ok" };
+      }
+      if (source === "unavailable") return { title: "Cost unavailable", detail: str(p, "message"), tone: "muted" };
+      break;
+    }
     case "cancel_requested":
       return { title: "Cancel requested", detail: `while ${statusLabel(str(p, "status"))}`, tone: "muted" };
     case "recovered":

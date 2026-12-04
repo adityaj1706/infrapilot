@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.findings.models import Finding
 from app.findings.report import AppliedPatch, FixedFinding, GoneFinding
+from app.integrations.infracost import CostEstimate, CostUnavailable
 from app.runs.states import RunStatus
 
 MAX_PROMPT_CHARS = 4000
@@ -92,6 +93,11 @@ class AttemptSummary(BaseModel):
     created_at: datetime
 
 
+# "infracost": an estimate; "unavailable": why there is none. Null before ESTIMATING
+# (and for runs estimated before Task 15, whose cost_source is "unavailable").
+Cost = Annotated[CostEstimate | CostUnavailable, Field(discriminator="source")]
+
+
 class RunOut(BaseModel):
     id: uuid.UUID
     project_id: int
@@ -102,7 +108,7 @@ class RunOut(BaseModel):
     attempt_count: int
     attempts: list[AttemptSummary]
     repairs: list[AppliedPatch]  # every patch that changed the spec, in order
-    cost: dict[str, Any] | None
+    cost: Cost | None
     cost_source: str | None
     error: dict[str, Any] | None
     cancel_requested: bool
@@ -143,6 +149,7 @@ class RunEventOut(BaseModel):
     stream; it documents the shape in the OpenAPI schema for the frontend types."""
 
     id: int
-    type: str  # "created", "status", "parsed", "repair", "repair_stopped", "cancel_requested", "recovered"
+    # "created", "status", "parsed", "repair", "repair_stopped", "cost", "cancel_requested", "recovered"
+    type: str
     payload: dict[str, Any]
     created_at: datetime
