@@ -178,9 +178,9 @@ DEMO = Path(__file__).parent.parent / "fixtures" / "demo" / "repair-demo.json"
 
 def test_repair_demo_spec_has_one_auto_fix_and_one_locked_field():
     s = InfraSpec.model_validate_json(DEMO.read_text(encoding="utf-8"))
-    fs = [finding("CKV_AWS_19"), finding("CKV_AWS_21"),
-          finding("CKV_AWS_293", resource="aws_db_instance.orders")]
+    # what Checkov 3.4.11 reported for it in the sandbox (encryption off does not fire CKV_AWS_19)
+    fs = [finding("CKV_AWS_21"), finding("CKV_AWS_293", resource="aws_db_instance.orders")]
     plan = plan_repair(s, fs)
-    assert sorted(p.path for p in plan.applied) == ["/buckets/0/encryption", "/buckets/0/versioning"]
+    assert [p.path for p in plan.applied] == ["/buckets/0/versioning"]
     assert [r.patch.path for r in plan.rejected] == ["/databases/0/deletion_protection"]
-    assert plan.findings[2].decision is not None and plan.findings[2].decision.kind == "locked_by_user"
+    assert plan.findings[1].decision is not None and plan.findings[1].decision.kind == "locked_by_user"
