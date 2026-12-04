@@ -6,8 +6,9 @@ const f = (check_id: string, finding_class: Finding["finding_class"], extra: Par
   message: check_id, finding_class, reason: "r", decision: null, ...extra,
 });
 
-const data = (findings: Finding[], fixed: RunFindings["fixed"] = []): RunFindings =>
-  ({ attempt: 1, validated: true, findings, fixed });
+const data = (findings: Finding[], fixed: RunFindings["fixed"] = [],
+              gone: RunFindings["no_longer_reported"] = []): RunFindings =>
+  ({ attempt: 1, validated: true, findings, fixed, no_longer_reported: gone });
 
 describe("groupFindings", () => {
   it("puts every class in its group and hides nothing", () => {
@@ -45,6 +46,29 @@ describe("groupFindings", () => {
     expect(blockerCount(g)).toBe(2);
     expect(tabLabel(g)).toBe("Findings (1 to decide · 0 fixed · 1 unclassified · 1 accepted)");
     expect(tabLabel(undefined)).toBe("Findings");
+  });
+});
+
+describe("fixed vs no longer reported", () => {
+  const patch = { attempt: 1, path: "/buckets/0/versioning", from_value: false, to_value: true, by: "rule" as const, finding: "CKV_AWS_21" };
+
+  it("puts only patch-linked findings in Fixed and the rest in No longer reported", () => {
+    const fixed = [{ finding: f("CKV_AWS_21", "auto_fix"), last_seen_attempt: 1, fixed_in_attempt: 2, patch }];
+    const gone = [{ finding: f("CKV_NEW_1", "llm_fix"), last_seen_attempt: 1, gone_in_attempt: 2 }];
+    const g = groupFindings(data([], fixed, gone), true);
+    expect(g.fixed.map((x) => x.finding.check_id)).toEqual(["CKV_AWS_21"]);
+    expect(g.noLongerReported.map((x) => x.finding.check_id)).toEqual(["CKV_NEW_1"]);
+    expect(tabLabel(g)).toBe("Findings (0 to decide · 1 fixed · 0 unclassified · 0 accepted)"); // gone is not "fixed"
+  });
+
+  it("a stated field's auto_fix finding is a decision labelled as stated by you", () => {
+    const locked = f("CKV_AWS_293", "needs_user", {
+      decision: { kind: "locked_by_user", detail: "You stated this value in your request, so automatic repair may not change it." },
+    });
+    const g = groupFindings(data([locked]), true);
+    expect(g.decision).toEqual([locked]);
+    expect(g.fixed).toEqual([]);
+    expect(decisionWhy(locked).label).toBe("You stated this value");
   });
 });
 

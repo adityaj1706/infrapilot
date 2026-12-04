@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import type { RunOut } from "../api/client";
 import {
-  type Finding, type FindingGroups, type FixedFinding, blockerCount, decisionWhy, ruleReason,
+  type Finding, type FindingGroups, type FixedFinding, type GoneFinding, blockerCount, decisionWhy, ruleReason,
 } from "../lib/findingGroups";
 import { patchChange, patchSentence } from "../lib/repairWords";
 
@@ -52,17 +52,24 @@ function FixedItem({ x, spec }: { x: FixedFinding; spec: RunOut["spec"] }) {
     <li className="rounded bg-white p-2">
       <Head f={x.finding} />
       <p className="mt-1 text-sm">{x.finding.message}</p>
-      {x.patch ? (
-        <p className="text-xs text-emerald-900">
-          {patchSentence(x.patch.path, x.patch.to_value, spec)}:{" "}
-          <span className="font-mono">{patchChange(x.patch.path, x.patch.from_value, x.patch.to_value, spec)}</span>
-          {" "}(by {x.patch.by === "llm" ? "the LLM" : "a rule"}), fixed in attempt {x.fixed_in_attempt}
-        </p>
-      ) : (
-        <p className="text-xs text-slate-600">
-          Gone in attempt {x.fixed_in_attempt}; no repair patch targeted it (a side effect of attempt {x.last_seen_attempt}'s repair).
-        </p>
-      )}
+      <p className="text-xs text-emerald-900">
+        {patchSentence(x.patch.path, x.patch.to_value, spec)}:{" "}
+        <span className="font-mono">{patchChange(x.patch.path, x.patch.from_value, x.patch.to_value, spec)}</span>
+        {" "}(by {x.patch.by === "llm" ? "the LLM" : "a rule"}), fixed in attempt {x.fixed_in_attempt}
+      </p>
+    </li>
+  );
+}
+
+function GoneItem({ x }: { x: GoneFinding }) {
+  return (
+    <li className="rounded bg-white p-2">
+      <Head f={x.finding} />
+      <p className="mt-1 text-sm">{x.finding.message}</p>
+      <p className="text-xs text-slate-600">
+        Not reported in attempt {x.gone_in_attempt} (last seen in attempt {x.last_seen_attempt}). No repair
+        patch targeted it, so it is not counted as fixed.
+      </p>
     </li>
   );
 }
@@ -85,7 +92,7 @@ export function FindingsView({ groups, validated, spec, final }: {
     <div className="space-y-4">
       {!validated && (
         <p className="rounded bg-slate-100 p-2 text-sm text-slate-700">
-          This attempt has not been fully checked yet (or its check failed), so nothing is shown as fixed.
+          This attempt's security scan did not complete (still running, or Terraform or Checkov failed), so nothing is shown as fixed or gone.
         </p>
       )}
       {final && blockers > 0 && (
@@ -101,6 +108,12 @@ export function FindingsView({ groups, validated, spec, final }: {
       <Section title="Fixed automatically" count={groups.fixed.length} tone="border-emerald-300 bg-emerald-50">
         {groups.fixed.map((x) => <FixedItem key={`${x.finding.tool}:${x.finding.check_id}:${x.finding.resource}`} x={x} spec={spec} />)}
       </Section>
+      {groups.noLongerReported.length > 0 && (
+        <Section title="No longer reported" count={groups.noLongerReported.length} tone="border-slate-300 bg-slate-50"
+          note={<p className="text-xs text-slate-600">These disappeared without a repair aimed at them: a side effect, not a fix.</p>}>
+          {groups.noLongerReported.map((x) => <GoneItem key={`${x.finding.tool}:${x.finding.check_id}:${x.finding.resource}`} x={x} />)}
+        </Section>
+      )}
       <Section title="Unclassified (no rule for this check)" count={groups.unclassified.length} tone="border-red-300 bg-red-50"
         note={<p className="text-xs text-red-900">No rule covers these checks, so nothing was repaired. They count as open at approval.</p>}>
         {groups.unclassified.map((f) => <PlainItem key={`${f.tool}:${f.check_id}:${f.resource}`} f={f} />)}

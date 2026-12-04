@@ -262,7 +262,18 @@ export interface components {
             last_seen_attempt: number;
             /** Fixed In Attempt */
             fixed_in_attempt: number;
-            patch: components["schemas"]["AppliedPatch"] | null;
+            patch: components["schemas"]["AppliedPatch"];
+        };
+        /**
+         * GoneFinding
+         * @description Disappeared, but no applied patch targeted it: "no longer reported", never "fixed".
+         */
+        GoneFinding: {
+            finding: components["schemas"]["Finding"];
+            /** Last Seen Attempt */
+            last_seen_attempt: number;
+            /** Gone In Attempt */
+            gone_in_attempt: number;
         };
         /** ProjectCreate */
         ProjectCreate: {
@@ -351,6 +362,8 @@ export interface components {
             findings: components["schemas"]["Finding"][];
             /** Fixed */
             fixed: components["schemas"]["FixedFinding"][];
+            /** No Longer Reported */
+            no_longer_reported: components["schemas"]["GoneFinding"][];
         };
         /** RunOut */
         RunOut: {

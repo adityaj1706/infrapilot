@@ -35,12 +35,16 @@ from app.api.schemas import (
     RunOut,
 )
 from app.findings.models import Finding
-from app.findings.report import AttemptRecord, applied_patches, fixed_by_repair
+from app.findings.report import (
+    AttemptRecord,
+    applied_patches,
+    fixed_by_repair,
+    no_longer_reported,
+    scan_completed,
+)
 from app.models.tables import Artifact, RunAttempt, RunEvent
 from app.runs.enqueue import ONE_ACTIVE_INDEX, insert_created_event
 from app.runs.states import ACTIVE, TERMINAL, RunStatus, assert_transition
-from app.sandbox import outcome as sandbox_outcome
-from app.sandbox.runner import SandboxResult
 from app.spec.secrets import find_secret, secret_message
 
 S = RunStatus
@@ -125,14 +129,6 @@ def submit_run(project_id: int, body: RunCreate, engine: EngineDep, user_id: Use
 # --- read -----------------------------------------------------------------
 
 
-def _validated(tool_results: dict[str, Any] | None) -> bool:
-    """The sandbox ran to completion: its findings are the attempt's findings.
-    Recomputed from the stored result with the worker's own rule."""
-    if tool_results is None:
-        return False
-    return sandbox_outcome.failure(SandboxResult.model_validate(tool_results)) is None
-
-
 def _records(conn: Connection, run_id: uuid.UUID, upto: int | None = None) -> list[AttemptRecord]:
     query = select(attempts.c.attempt_no, attempts.c.spec, attempts.c.findings, attempts.c.patches,
                    attempts.c.tool_results).where(attempts.c.run_id == run_id)
@@ -141,7 +137,7 @@ def _records(conn: Connection, run_id: uuid.UUID, upto: int | None = None) -> li
     return [
         AttemptRecord(attempt_no=r.attempt_no, spec=r.spec,
                       findings=[Finding.model_validate(f) for f in r.findings],
-                      patches=r.patches, validated=_validated(r.tool_results))
+                      patches=r.patches, validated=scan_completed(r.tool_results))
         for r in conn.execute(query.order_by(attempts.c.attempt_no))
     ]
 
@@ -198,13 +194,15 @@ def get_findings(run_id: uuid.UUID, engine: EngineDep, user_id: UserIdDep,
         if attempt is None:
             attempt = conn.scalar(select(func.max(attempts.c.attempt_no)).where(attempts.c.run_id == run_id))
             if attempt is None:
-                return RunFindings(attempt=None, validated=False, findings=[], fixed=[])
+                return RunFindings(attempt=None, validated=False, findings=[], fixed=[],
+                                   no_longer_reported=[])
         records = _records(conn, run_id, upto=attempt)
     target = next((r for r in records if r.attempt_no == attempt), None)
     if target is None:
         raise ApiError(404, "not_found", f"attempt {attempt} does not exist")
     return RunFindings(attempt=attempt, validated=target.validated, findings=target.findings,
-                       fixed=fixed_by_repair(records, attempt))
+                       fixed=fixed_by_repair(records, attempt),
+                       no_longer_reported=no_longer_reported(records, attempt))
 
 
 # --- cancel ---------------------------------------------------------------

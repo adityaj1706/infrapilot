@@ -24,8 +24,17 @@ from app.models.seed import DEMO_USER_NAME
 from app.models.tables import Artifact, Project, Run, RunAttempt, RunEvent, User
 from app.runs.steps import parse_stub
 from app.runs.worker import Worker
+from app.sandbox.runner import SandboxResult
 from app.spec.models import InfraSpec
-from tests.db.test_worker import HAPPY_EVENTS, FakeSandbox, ScriptedSandbox, checkov_report, passing
+from tests.db.test_worker import (
+    HAPPY_EVENTS,
+    FakeSandbox,
+    ScriptedSandbox,
+    _step,
+    checkov_report,
+    passing,
+    with_checkov,
+)
 
 pytestmark = pytest.mark.db
 
@@ -155,7 +164,7 @@ def test_project_run_status_and_files_end_to_end(client, committed_engine):
     assert [a["attempt_no"] for a in run["attempts"]] == [1]
     assert run["attempts"][0]["findings_count"] == 0
     assert client.get(f"/api/runs/{run_id}/findings").json() == {
-        "attempt": 1, "validated": True, "findings": [], "fixed": []}
+        "attempt": 1, "validated": True, "findings": [], "fixed": [], "no_longer_reported": []}
     assert run["repairs"] == []
 
     files = client.get(f"/api/runs/{run_id}/files").json()
@@ -183,14 +192,14 @@ FINDING = {"tool": "checkov", "check_id": "CKV_AWS_21", "severity": "medium",
 def test_findings_default_to_the_newest_attempt(client, committed_engine):
     run_id = submit(client, new_project(client)).json()["run_id"]
     assert client.get(f"/api/runs/{run_id}/findings").json() == {
-        "attempt": None, "validated": False, "findings": [], "fixed": []}
+        "attempt": None, "validated": False, "findings": [], "fixed": [], "no_longer_reported": []}
     with committed_engine.begin() as conn:
         conn.execute(insert(attempts).values(run_id=run_id, attempt_no=1, spec={}, spec_hash="a",
                                              findings=[FINDING]))
         conn.execute(insert(attempts).values(run_id=run_id, attempt_no=2, spec={}, spec_hash="b"))
     # attempt 2 is not validated: FINDING missing from it does not make it "fixed"
     assert client.get(f"/api/runs/{run_id}/findings").json() == {
-        "attempt": 2, "validated": False, "findings": [], "fixed": []}
+        "attempt": 2, "validated": False, "findings": [], "fixed": [], "no_longer_reported": []}
     first = client.get(f"/api/runs/{run_id}/findings?attempt=1").json()
     # stored before Task 14: no reason or decision, shown as null rather than guessed
     assert first["findings"] == [{**FINDING, "reason": None, "decision": None}]
@@ -198,17 +207,47 @@ def test_findings_default_to_the_newest_attempt(client, committed_engine):
     assert_error(client.get(f"/api/runs/{run_id}/findings?attempt=0"), 422, "validation_error")
 
 
-def test_a_failed_sandbox_run_is_not_validated(client, committed_engine):
+class ResultSandbox:
+    """Returns one SandboxResult per call, in order: attempt 1, 2, ..."""
+
+    def __init__(self, *results):
+        self.results = list(results)
+
+    def __call__(self, files, timeout_s, run_id):
+        return self.results.pop(0)
+
+
+def run_two_attempts(client, engine, second) -> str:
+    """Attempt 1 has an auto_fix finding (repaired); attempt 2's sandbox result is `second`."""
     run_id = submit(client, new_project(client)).json()["run_id"]
-    timed_out = passing().model_dump(mode="json", by_alias=True)
-    timed_out["steps"][-1]["timed_out"] = True
-    with committed_engine.begin() as conn:
-        conn.execute(insert(attempts).values(run_id=run_id, attempt_no=1, spec={}, spec_hash="a",
-                                             tool_results=passing().model_dump(mode="json", by_alias=True)))
-        conn.execute(insert(attempts).values(run_id=run_id, attempt_no=2, spec={}, spec_hash="b",
-                                             tool_results=timed_out))
+    sandbox = ResultSandbox(with_checkov(checkov_report(("CKV_AWS_19", "aws_s3_bucket.uploads"))), second)
+    assert Worker(engine, parse=lambda p: REPAIR_SPEC, sandbox=sandbox).run_once()
+    return run_id
+
+
+CHECKOV_CRASH = _step("checkov", 2, "Traceback (most recent call last): ...")
+
+
+@pytest.mark.parametrize("second", [
+    SandboxResult(schema_version=1, steps=[_step("fmt"), _step("init"), _step("validate"), CHECKOV_CRASH]),
+    SandboxResult(schema_version=1, steps=[_step("fmt"), _step("init"), _step("validate", 1)]),
+], ids=["checkov-crashed", "validate-failed"])
+def test_an_attempt_whose_scan_did_not_complete_fixes_nothing(client, committed_engine, second):
+    run_id = run_two_attempts(client, committed_engine, second)
+    run = client.get(f"/api/runs/{run_id}").json()
+    assert run["status"] == "FAILED" and run["attempt_count"] == 2  # the worker refused attempt 2 too
+    second_view = client.get(f"/api/runs/{run_id}/findings?attempt=2").json()
+    assert second_view["validated"] is False
+    assert second_view["fixed"] == [] and second_view["no_longer_reported"] == []
     assert client.get(f"/api/runs/{run_id}/findings?attempt=1").json()["validated"] is True
-    assert client.get(f"/api/runs/{run_id}/findings?attempt=2").json()["validated"] is False
+
+
+def test_a_completed_second_scan_does_fix(client, committed_engine):
+    # failing input for the test above: the same run with a clean attempt 2 shows the fix
+    run_id = run_two_attempts(client, committed_engine, passing())
+    latest = client.get(f"/api/runs/{run_id}/findings").json()
+    assert latest["validated"] is True
+    assert [x["finding"]["check_id"] for x in latest["fixed"]] == ["CKV_AWS_19"]
 
 
 REPAIR_SPEC = InfraSpec.model_validate({
@@ -247,6 +286,54 @@ def test_fixed_by_repair_and_recorded_decisions(client, committed_engine):
     assert fixed["patch"]["path"] == "/buckets/0/encryption"
     # failing input: the first attempt has nothing fixed yet
     assert client.get(f"/api/runs/{run_id}/findings?attempt=1").json()["fixed"] == []
+
+
+LOCKED_CASES = [  # (spec, explicit path, auto_fix check, resource) for every tunable rule field
+    ({"buckets": [{"name": "data", "encryption": False}]}, "/buckets/0/encryption",
+     "CKV_AWS_19", "aws_s3_bucket.data"),
+    ({"buckets": [{"name": "data", "versioning": False}]}, "/buckets/0/versioning",
+     "CKV_AWS_21", "aws_s3_bucket.data"),
+    ({"buckets": [{"name": "data", "public_read": True}]}, "/buckets/0/public_read",
+     "CKV_AWS_53", "aws_s3_bucket_public_access_block.data"),
+    ({"databases": [{"name": "main", "backup_days": 0}]}, "/databases/0/backup_days",
+     "CKV_AWS_133", "aws_db_instance.main"),
+    ({"databases": [{"name": "main", "deletion_protection": False}]}, "/databases/0/deletion_protection",
+     "CKV_AWS_293", "aws_db_instance.main"),
+]
+
+
+@pytest.mark.parametrize("components,path,check,resource", LOCKED_CASES, ids=[c[1] for c in LOCKED_CASES])
+def test_a_stated_field_is_never_repaired_and_is_the_users_decision(client, committed_engine, components,
+                                                                    path, check, resource):
+    """Invariant (CLAUDE.md 3): an explicit field with an auto_fix finding is never patched.
+    A second, unstated bucket is repaired in the same run, so the loop really ran."""
+    data = {"name": "demo", "network": {"nat_gateway": "none"}, **components, "explicit": [path]}
+    data["buckets"] = [*data.get("buckets", []), {"name": "other", "versioning": False}]
+    spec = InfraSpec.model_validate(data)
+    stated = (check, resource)
+    other = ("CKV_AWS_21", "aws_s3_bucket.other")
+    run_id = submit(client, new_project(client)).json()["run_id"]
+    sandbox = ScriptedSandbox(checkov_report(stated, other), checkov_report(stated))
+    assert Worker(committed_engine, parse=lambda p: spec, sandbox=sandbox).run_once()
+
+    run = client.get(f"/api/runs/{run_id}").json()
+    assert run["status"] == "READY"
+    repaired = [r["path"] for r in run["repairs"]]
+    assert path not in repaired and repaired  # the other bucket was repaired, the stated field never
+    # the user's value is kept
+    assert _pointer(run["spec"], path) == _pointer(spec.model_dump(mode="json"), path)
+    for attempt in (1, 2):
+        findings = client.get(f"/api/runs/{run_id}/findings?attempt={attempt}").json()["findings"]
+        [f] = [f for f in findings if (f["check_id"], f["resource"]) == stated]
+        assert f["finding_class"] == "needs_user"
+        assert f["decision"]["kind"] == "locked_by_user"
+        assert "You stated this value" in f["decision"]["detail"]
+
+
+def _pointer(doc, path):
+    for part in path.strip("/").split("/"):
+        doc = doc[int(part)] if isinstance(doc, list) else doc[part]
+    return doc
 
 
 def test_a_later_rule_table_change_does_not_alter_an_old_runs_reasons(client, committed_engine, monkeypatch):

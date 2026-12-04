@@ -7,11 +7,13 @@ import type { components } from "../api/schema";
 type Schemas = components["schemas"];
 export type Finding = Schemas["Finding"];
 export type FixedFinding = Schemas["FixedFinding"];
+export type GoneFinding = Schemas["GoneFinding"];
 export type RunFindings = Schemas["RunFindings"];
 
 export interface FindingGroups {
   decision: Finding[]; // needs_user, and auto_fix left open when repair stopped
-  fixed: FixedFinding[];
+  fixed: FixedFinding[]; // gone AND linked to the applied patch that fixed it
+  noLongerReported: GoneFinding[]; // gone, but no applied patch targeted it: never called "fixed"
   unclassified: Finding[]; // llm_fix: no rule for the check
   baseline: Finding[]; // accepted_baseline
   repairing: Finding[]; // auto_fix that repair handles in the next attempt
@@ -30,7 +32,10 @@ function bySeverity(a: Finding, b: Finding): number {
  * while the run is still working) the same finding is on its way to repair.
  */
 export function groupFindings(data: RunFindings, final: boolean): FindingGroups {
-  const g: FindingGroups = { decision: [], fixed: data.fixed, unclassified: [], baseline: [], repairing: [], internal: [] };
+  const g: FindingGroups = {
+    decision: [], fixed: data.fixed, noLongerReported: data.no_longer_reported,
+    unclassified: [], baseline: [], repairing: [], internal: [],
+  };
   for (const f of data.findings) {
     switch (f.finding_class) {
       case "needs_user":

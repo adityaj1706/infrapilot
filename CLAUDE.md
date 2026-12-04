@@ -114,7 +114,8 @@ REPAIRING (`app/findings/repair.py`), the one place that applies the user lock
 `cap` (3 attempts), `no_progress`, `no_patch` or `cycle`. Each applied or
 locked patch writes a `repair` event. No LLM repair (`llm_fix` stays open).
 Each finding records its `reason` and `decision` when classified, locked or stopped;
-`GET /runs/{id}/findings?attempt=N` adds `validated` and `fixed` (`app/findings/report.py`).
+`GET /runs/{id}/findings?attempt=N` adds `validated` (scan completed), `fixed` (linked to an
+applied patch) and `no_longer_reported` (`app/findings/report.py`).
 The `parsed` event names the model (`fake` for the fake provider; `LLM_FAKE_SPEC`).
 ESTIMATING is a STUB that records cost as unavailable.
 Sandbox containers carry `infrapilot.sandbox=1` and `infrapilot.run_id` labels;

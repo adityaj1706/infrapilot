@@ -8,7 +8,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.findings.models import Finding
-from app.findings.report import AppliedPatch, FixedFinding
+from app.findings.report import AppliedPatch, FixedFinding, GoneFinding
 from app.runs.states import RunStatus
 
 MAX_PROMPT_CHARS = 4000
@@ -124,11 +124,13 @@ class RunFiles(BaseModel):
 
 class RunFindings(BaseModel):
     attempt: int | None  # null when the run has no attempt yet
-    # False until the sandbox ran to completion for this attempt; `fixed` is
-    # then empty, because missing findings would only mean "not checked yet".
+    # True only if this attempt's scan completed: fmt, init and validate passed and
+    # Checkov finished with a readable report. When false, `fixed` and
+    # `no_longer_reported` are empty: a missing finding means "not checked".
     validated: bool
     findings: list[Finding]  # `reason` and `decision` as recorded; null before Task 14
-    fixed: list[FixedFinding]  # present in an earlier attempt, gone in this one
+    fixed: list[FixedFinding]  # gone in this attempt, linked to the applied patch that fixed it
+    no_longer_reported: list[GoneFinding]  # gone, but no applied patch targeted it
 
 
 class CancelResult(BaseModel):
