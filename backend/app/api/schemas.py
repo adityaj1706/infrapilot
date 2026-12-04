@@ -8,6 +8,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.findings.models import Finding
+from app.findings.report import AppliedPatch, FixedFinding
 from app.runs.states import RunStatus
 
 MAX_PROMPT_CHARS = 4000
@@ -100,6 +101,7 @@ class RunOut(BaseModel):
     explicit_paths: list[str]
     attempt_count: int
     attempts: list[AttemptSummary]
+    repairs: list[AppliedPatch]  # every patch that changed the spec, in order
     cost: dict[str, Any] | None
     cost_source: str | None
     error: dict[str, Any] | None
@@ -122,7 +124,11 @@ class RunFiles(BaseModel):
 
 class RunFindings(BaseModel):
     attempt: int | None  # null when the run has no attempt yet
-    findings: list[Finding]
+    # False until the sandbox ran to completion for this attempt; `fixed` is
+    # then empty, because missing findings would only mean "not checked yet".
+    validated: bool
+    findings: list[Finding]  # `reason` and `decision` as recorded; null before Task 14
+    fixed: list[FixedFinding]  # present in an earlier attempt, gone in this one
 
 
 class CancelResult(BaseModel):
@@ -135,6 +141,6 @@ class RunEventOut(BaseModel):
     stream; it documents the shape in the OpenAPI schema for the frontend types."""
 
     id: int
-    type: str  # "created", "status", "parsed", "cancel_requested", "recovered"
+    type: str  # "created", "status", "parsed", "repair", "repair_stopped", "cancel_requested", "recovered"
     payload: dict[str, Any]
     created_at: datetime

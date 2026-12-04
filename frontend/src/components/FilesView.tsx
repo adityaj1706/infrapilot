@@ -37,7 +37,6 @@ export function FilesView({ files }: { files: RunFiles | undefined }) {
   return (
     <div className="flex min-h-96 gap-3">
       <ul className="w-44 shrink-0 space-y-0.5 text-sm">
-        <li className="mb-1 text-xs text-slate-500">Attempt {files.attempt}</li>
         {files.files.map((f) => (
           <li key={f.path}>
             <button

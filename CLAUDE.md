@@ -96,7 +96,8 @@ terminal state). Demo user only; 503 `demo_user_missing` until `make seed`.
 No approve endpoint yet (publish task). Every new run starts with a
 `created` event (API submit and enqueue, same transaction).
 Web (`make web`, `frontend/`): home (projects, prompt, examples) and run page
-(timeline via SSE, Spec tab with You asked/Assumed tags, Files tab with Shiki).
+(timeline via SSE with readable repair entries, Spec tab with Changed by repair/You
+asked/Assumed tags, Files tab with Shiki, Findings tab; attempt selector on both).
 Vitest for pure logic in `src/lib/`; no Playwright yet. Types come from OpenAPI.
 Worker (`python -m app.runs.worker`, `python -m app.runs.enqueue --prompt`):
 PARSING calls the LLM (`app/spec/parser.py`, `app/integrations/llm.py`; Gemini,
@@ -112,6 +113,9 @@ REPAIRING (`app/findings/repair.py`), the one place that applies the user lock
 (locked -> `needs_user`) and decides to stop: `repair_stopped` event with
 `cap` (3 attempts), `no_progress`, `no_patch` or `cycle`. Each applied or
 locked patch writes a `repair` event. No LLM repair (`llm_fix` stays open).
+Each finding records its `reason` and `decision` when classified, locked or stopped;
+`GET /runs/{id}/findings?attempt=N` adds `validated` and `fixed` (`app/findings/report.py`).
+The `parsed` event names the model (`fake` for the fake provider; `LLM_FAKE_SPEC`).
 ESTIMATING is a STUB that records cost as unavailable.
 Sandbox containers carry `infrapilot.sandbox=1` and `infrapilot.run_id` labels;
 nothing removes orphaned containers yet (future: remove only containers whose

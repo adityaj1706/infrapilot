@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from app.findings.models import Finding, FindingClass
+from app.findings.models import Decision, Finding, FindingClass
 from app.spec.models import InfraSpec
 
 C = FindingClass
@@ -110,10 +110,21 @@ def classify(check_id: str) -> Rule:
     return RULES.get(check_id, NO_RULE)
 
 
+NO_AUTOMATIC_FIX = "No automatic fix: it costs money or needs something only you can provide."
+PROD_PUBLIC_LB = "Public load balancer in prod: a skip that is baseline in dev and staging is your call here."
+
+
+def decision_for(rule: Rule) -> Decision | None:
+    """The decision a rule's class implies on its own (before the lock or the spec)."""
+    if rule.finding_class is C.NEEDS_USER:
+        return Decision(kind="no_automatic_fix", detail=NO_AUTOMATIC_FIX)
+    return None
+
+
 # A public load balancer in production: these baseline skips become the user's
 # decision, because the stack faces the internet with real traffic. Dev and
-# staging keep the baseline. Medium, like the HTTP-only findings: shown for a
-# decision, not (yet) blocking approval.
+# staging keep the baseline. Medium, like the HTTP-only findings; like every
+# open finding that is not baseline, approval needs it accepted (Task 16).
 PUBLIC_PROD_LB: dict[str, Rule] = {
     "CKV2_AWS_28": Rule(C.NEEDS_USER, "medium",
                          "public production load balancer has no WAF web ACL: attach one or accept"),
@@ -135,6 +146,9 @@ def classify_for_spec(spec: InfraSpec, findings: list[Finding]) -> list[Finding]
     for f in findings:
         rule = PUBLIC_PROD_LB.get(f.check_id)
         if f.tool == "checkov" and rule is not None and f.resource in public_lbs:
-            f = f.model_copy(update={"finding_class": rule.finding_class, "severity": rule.severity})
+            f = f.model_copy(update={
+                "finding_class": rule.finding_class, "severity": rule.severity, "reason": rule.reason,
+                "decision": Decision(kind="prod_public_lb", detail=PROD_PUBLIC_LB),
+            })
         out.append(f)
     return out

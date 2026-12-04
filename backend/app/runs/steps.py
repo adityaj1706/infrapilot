@@ -24,14 +24,14 @@ from sqlalchemy.dialects.postgresql import insert
 
 from app.findings.models import Finding
 from app.findings.normalise import NormaliseError, findings_from_result
-from app.findings.repair import auto_fixable, plan_repair, stop_reason
+from app.findings.repair import auto_fixable, mark_stopped, plan_repair, stop_reason
 from app.findings.rules import classify_for_spec
 from app.models.tables import Artifact, Run, RunAttempt, RunEvent
 from app.runs.states import MAX_REPAIR_ATTEMPTS, RunStatus
 from app.sandbox import outcome as sandbox_outcome
 from app.sandbox.runner import SandboxError, SandboxResult
 from app.spec.models import InfraSpec, resolve_pointer
-from app.spec.parser import LLMInvalidOutput, LLMUnavailable
+from app.spec.parser import LLMInvalidOutput, LLMUnavailable, Parsed
 from app.spec.secrets import find_secret, secret_message
 from app.terraform.renderer import render
 
@@ -43,7 +43,9 @@ artifacts = Artifact.__table__
 
 MAX_ERROR_MESSAGE = 2000
 
-ParseFn = Callable[[str], InfraSpec]
+# The real parser returns Parsed (spec plus the model that answered); test
+# stubs may return a bare InfraSpec, recorded with no model.
+ParseFn = Callable[[str], "InfraSpec | Parsed"]
 SandboxFn = Callable[[dict[str, str], int, str], SandboxResult]
 
 # A fixed spec for tests and LLM_PROVIDER=fake: one private bucket and no NAT
@@ -107,15 +109,20 @@ def parsing(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
     if (kind := find_secret(run.prompt)) is not None:
         return Outcome(S.REJECTED, error=error(S.PARSING, "possible_secret", secret_message(kind)))
     try:
-        spec = ctx.parse(run.prompt)
+        result = ctx.parse(run.prompt)
     except LLMUnavailable as exc:
         return Outcome(S.FAILED, error=error(S.PARSING, "llm_unavailable", str(exc)))
     except LLMInvalidOutput as exc:
         return Outcome(S.FAILED, error=error(S.PARSING, "llm_invalid_output", str(exc)))
+    if isinstance(result, Parsed):
+        spec, model, fallback = result.spec, result.model, result.fallback
+    else:
+        spec, model, fallback = result, None, False
     data = spec.model_dump(mode="json")
     summary = {
         "services": len(spec.services), "databases": len(spec.databases), "buckets": len(spec.buckets),
         "assumptions": len(spec.assumptions), "unsupported": len(spec.unsupported),
+        "model": model, "fallback": fallback,
     }
 
     def write(c: Connection) -> None:
@@ -283,7 +290,9 @@ def repairing(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
         events_payloads = [
             _patch_event(spec_data, attempt_no, p, applied=True) for p in plan.applied
         ] + events_payloads
-    stored_findings = [f.model_dump(mode="json") for f in plan.findings]
+    # On a stop, the auto_fix findings left open become the user's decision.
+    final = plan.findings if reason is None else mark_stopped(plan.findings, reason)
+    stored_findings = [f.model_dump(mode="json") for f in final]
     stored_patches = list(events_payloads)  # same records, kept on the attempt row
     next_status = S.GENERATING if go else S.ESTIMATING
 

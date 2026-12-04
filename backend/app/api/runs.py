@@ -35,9 +35,12 @@ from app.api.schemas import (
     RunOut,
 )
 from app.findings.models import Finding
+from app.findings.report import AttemptRecord, applied_patches, fixed_by_repair
 from app.models.tables import Artifact, RunAttempt, RunEvent
 from app.runs.enqueue import ONE_ACTIVE_INDEX, insert_created_event
 from app.runs.states import ACTIVE, TERMINAL, RunStatus, assert_transition
+from app.sandbox import outcome as sandbox_outcome
+from app.sandbox.runner import SandboxResult
 from app.spec.secrets import find_secret, secret_message
 
 S = RunStatus
@@ -122,6 +125,27 @@ def submit_run(project_id: int, body: RunCreate, engine: EngineDep, user_id: Use
 # --- read -----------------------------------------------------------------
 
 
+def _validated(tool_results: dict[str, Any] | None) -> bool:
+    """The sandbox ran to completion: its findings are the attempt's findings.
+    Recomputed from the stored result with the worker's own rule."""
+    if tool_results is None:
+        return False
+    return sandbox_outcome.failure(SandboxResult.model_validate(tool_results)) is None
+
+
+def _records(conn: Connection, run_id: uuid.UUID, upto: int | None = None) -> list[AttemptRecord]:
+    query = select(attempts.c.attempt_no, attempts.c.spec, attempts.c.findings, attempts.c.patches,
+                   attempts.c.tool_results).where(attempts.c.run_id == run_id)
+    if upto is not None:
+        query = query.where(attempts.c.attempt_no <= upto)
+    return [
+        AttemptRecord(attempt_no=r.attempt_no, spec=r.spec,
+                      findings=[Finding.model_validate(f) for f in r.findings],
+                      patches=r.patches, validated=_validated(r.tool_results))
+        for r in conn.execute(query.order_by(attempts.c.attempt_no))
+    ]
+
+
 @router.get("/runs/{run_id}", response_model=RunOut)
 def get_run(run_id: uuid.UUID, engine: EngineDep, user_id: UserIdDep) -> RunOut:
     with engine.connect() as conn:
@@ -134,10 +158,11 @@ def get_run(run_id: uuid.UUID, engine: EngineDep, user_id: UserIdDep) -> RunOut:
                    func.jsonb_array_length(attempts.c.findings).label("findings_count"))
             .where(attempts.c.run_id == run_id).order_by(attempts.c.attempt_no)
         ).all()
+        repairs = applied_patches(_records(conn, run_id))
     return RunOut(
         id=r.id, project_id=r.project_id, status=r.status, prompt=r.prompt, spec=r.spec,
         explicit_paths=r.explicit_paths, attempt_count=r.attempt_count,
-        attempts=[AttemptSummary(**a._mapping) for a in rows],
+        attempts=[AttemptSummary(**a._mapping) for a in rows], repairs=repairs,
         cost=r.cost, cost_source=r.cost_source, error=r.error,
         cancel_requested=r.cancel_requested, created_at=r.created_at, updated_at=r.updated_at,
     )
@@ -166,20 +191,20 @@ def get_files(run_id: uuid.UUID, engine: EngineDep, user_id: UserIdDep,
 @router.get("/runs/{run_id}/findings", response_model=RunFindings)
 def get_findings(run_id: uuid.UUID, engine: EngineDep, user_id: UserIdDep,
                  attempt: Annotated[int | None, Query(ge=1)] = None) -> RunFindings:
-    """The attempt's classified findings (newest attempt by default)."""
+    """The attempt's classified findings (newest attempt by default), and the
+    findings earlier attempts had that repair fixed by this one."""
     with engine.connect() as conn:
         assert_run_visible(conn, run_id, user_id)
-        query = select(attempts.c.attempt_no, attempts.c.findings).where(attempts.c.run_id == run_id)
         if attempt is None:
-            row = conn.execute(query.order_by(attempts.c.attempt_no.desc()).limit(1)).first()
-            if row is None:
-                return RunFindings(attempt=None, findings=[])
-        else:
-            row = conn.execute(query.where(attempts.c.attempt_no == attempt)).first()
-            if row is None:
-                raise ApiError(404, "not_found", f"attempt {attempt} does not exist")
-    return RunFindings(attempt=row.attempt_no,
-                       findings=[Finding.model_validate(f) for f in row.findings])
+            attempt = conn.scalar(select(func.max(attempts.c.attempt_no)).where(attempts.c.run_id == run_id))
+            if attempt is None:
+                return RunFindings(attempt=None, validated=False, findings=[], fixed=[])
+        records = _records(conn, run_id, upto=attempt)
+    target = next((r for r in records if r.attempt_no == attempt), None)
+    if target is None:
+        raise ApiError(404, "not_found", f"attempt {attempt} does not exist")
+    return RunFindings(attempt=attempt, validated=target.validated, findings=target.findings,
+                       fixed=fixed_by_repair(records, attempt))
 
 
 # --- cancel ---------------------------------------------------------------

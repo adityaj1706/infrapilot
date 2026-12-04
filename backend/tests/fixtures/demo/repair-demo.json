@@ -1,0 +1,15 @@
+{
+  "name": "repair-demo",
+  "region": "us-east-1",
+  "environment": "dev",
+  "network": {"nat_gateway": "none"},
+  "databases": [{"name": "orders", "deletion_protection": false}],
+  "buckets": [{"name": "uploads", "encryption": false, "versioning": false}],
+  "explicit": ["/databases/0/engine", "/databases/0/deletion_protection"],
+  "assumptions": [
+    "Fixed demo spec (LLM_FAKE_SPEC): the prompt is ignored",
+    "Bucket uploads: encryption and versioning off were assumed, not asked, so repair may change them",
+    "Database orders: deletion protection off was asked, so repair may not change it"
+  ],
+  "unsupported": []
+}

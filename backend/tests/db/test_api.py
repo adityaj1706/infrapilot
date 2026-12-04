@@ -18,11 +18,14 @@ from sqlalchemy import func, insert, select, text, update
 from app.api import events as events_module
 from app.api import runs as runs_module
 from app.api.main import create_app
+from app.findings import rules
+from app.findings.models import FindingClass
 from app.models.seed import DEMO_USER_NAME
 from app.models.tables import Artifact, Project, Run, RunAttempt, RunEvent, User
 from app.runs.steps import parse_stub
 from app.runs.worker import Worker
-from tests.db.test_worker import HAPPY_EVENTS, FakeSandbox
+from app.spec.models import InfraSpec
+from tests.db.test_worker import HAPPY_EVENTS, FakeSandbox, ScriptedSandbox, checkov_report, passing
 
 pytestmark = pytest.mark.db
 
@@ -151,7 +154,9 @@ def test_project_run_status_and_files_end_to_end(client, committed_engine):
     assert run["status"] == "READY" and run["spec"]["name"] == "demo"
     assert [a["attempt_no"] for a in run["attempts"]] == [1]
     assert run["attempts"][0]["findings_count"] == 0
-    assert client.get(f"/api/runs/{run_id}/findings").json() == {"attempt": 1, "findings": []}
+    assert client.get(f"/api/runs/{run_id}/findings").json() == {
+        "attempt": 1, "validated": True, "findings": [], "fixed": []}
+    assert run["repairs"] == []
 
     files = client.get(f"/api/runs/{run_id}/files").json()
     assert files["attempt"] == 1 and "storage.tf" in {f["path"] for f in files["files"]}
@@ -177,16 +182,81 @@ FINDING = {"tool": "checkov", "check_id": "CKV_AWS_21", "severity": "medium",
 
 def test_findings_default_to_the_newest_attempt(client, committed_engine):
     run_id = submit(client, new_project(client)).json()["run_id"]
-    assert client.get(f"/api/runs/{run_id}/findings").json() == {"attempt": None, "findings": []}
+    assert client.get(f"/api/runs/{run_id}/findings").json() == {
+        "attempt": None, "validated": False, "findings": [], "fixed": []}
     with committed_engine.begin() as conn:
         conn.execute(insert(attempts).values(run_id=run_id, attempt_no=1, spec={}, spec_hash="a",
                                              findings=[FINDING]))
         conn.execute(insert(attempts).values(run_id=run_id, attempt_no=2, spec={}, spec_hash="b"))
-    assert client.get(f"/api/runs/{run_id}/findings").json() == {"attempt": 2, "findings": []}
+    # attempt 2 is not validated: FINDING missing from it does not make it "fixed"
+    assert client.get(f"/api/runs/{run_id}/findings").json() == {
+        "attempt": 2, "validated": False, "findings": [], "fixed": []}
     first = client.get(f"/api/runs/{run_id}/findings?attempt=1").json()
-    assert first == {"attempt": 1, "findings": [FINDING]}
+    # stored before Task 14: no reason or decision, shown as null rather than guessed
+    assert first["findings"] == [{**FINDING, "reason": None, "decision": None}]
     assert_error(client.get(f"/api/runs/{run_id}/findings?attempt=3"), 404, "not_found")
     assert_error(client.get(f"/api/runs/{run_id}/findings?attempt=0"), 422, "validation_error")
+
+
+def test_a_failed_sandbox_run_is_not_validated(client, committed_engine):
+    run_id = submit(client, new_project(client)).json()["run_id"]
+    timed_out = passing().model_dump(mode="json", by_alias=True)
+    timed_out["steps"][-1]["timed_out"] = True
+    with committed_engine.begin() as conn:
+        conn.execute(insert(attempts).values(run_id=run_id, attempt_no=1, spec={}, spec_hash="a",
+                                             tool_results=passing().model_dump(mode="json", by_alias=True)))
+        conn.execute(insert(attempts).values(run_id=run_id, attempt_no=2, spec={}, spec_hash="b",
+                                             tool_results=timed_out))
+    assert client.get(f"/api/runs/{run_id}/findings?attempt=1").json()["validated"] is True
+    assert client.get(f"/api/runs/{run_id}/findings?attempt=2").json()["validated"] is False
+
+
+REPAIR_SPEC = InfraSpec.model_validate({
+    "name": "demo", "network": {"nat_gateway": "none"},
+    "buckets": [{"name": "uploads", "encryption": False},
+                {"name": "site", "public_read": True}],
+    "explicit": ["/buckets/1/public_read"],
+})
+
+
+def repaired_run(client, engine) -> str:
+    """Attempt 1: encryption off (fixed by repair) and a locked public bucket; attempt 2: only the lock."""
+    run_id = submit(client, new_project(client)).json()["run_id"]
+    locked = ("CKV_AWS_53", "aws_s3_bucket_public_access_block.site")
+    sandbox = ScriptedSandbox(checkov_report(("CKV_AWS_19", "aws_s3_bucket.uploads"), locked),
+                              checkov_report(locked))
+    assert Worker(engine, parse=lambda p: REPAIR_SPEC, sandbox=sandbox).run_once()
+    return run_id
+
+
+def test_fixed_by_repair_and_recorded_decisions(client, committed_engine):
+    run_id = repaired_run(client, committed_engine)
+    run = client.get(f"/api/runs/{run_id}").json()
+    assert run["status"] == "READY" and [a["attempt_no"] for a in run["attempts"]] == [1, 2]
+    assert run["repairs"] == [{"attempt": 1, "path": "/buckets/0/encryption", "from_value": False,
+                               "to_value": True, "by": "rule", "finding": "CKV_AWS_19"}]
+
+    latest = client.get(f"/api/runs/{run_id}/findings").json()
+    assert latest["attempt"] == 2 and latest["validated"] is True
+    [open_] = latest["findings"]
+    assert open_["check_id"] == "CKV_AWS_53" and open_["finding_class"] == "needs_user"
+    assert open_["decision"]["kind"] == "locked_by_user"
+    [fixed] = latest["fixed"]
+    assert fixed["finding"]["check_id"] == "CKV_AWS_19"
+    assert (fixed["last_seen_attempt"], fixed["fixed_in_attempt"]) == (1, 2)
+    assert fixed["patch"]["path"] == "/buckets/0/encryption"
+    # failing input: the first attempt has nothing fixed yet
+    assert client.get(f"/api/runs/{run_id}/findings?attempt=1").json()["fixed"] == []
+
+
+def test_a_later_rule_table_change_does_not_alter_an_old_runs_reasons(client, committed_engine, monkeypatch):
+    run_id = repaired_run(client, committed_engine)
+    before = client.get(f"/api/runs/{run_id}/findings").json()
+    monkeypatch.setitem(rules.RULES, "CKV_AWS_53", rules.Rule(FindingClass.NEEDS_USER, "high", "changed"))
+    monkeypatch.setattr(rules, "NO_AUTOMATIC_FIX", "changed")
+    after = client.get(f"/api/runs/{run_id}/findings").json()
+    assert after == before
+    assert after["findings"][0]["reason"] == "public ACLs not blocked: set public_read = false"
 
 
 def test_invalid_bodies_use_the_error_shape(client):

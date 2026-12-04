@@ -47,6 +47,7 @@ export function useRunEvents(runId: string) {
       seen.current.add(event.id);
       setEvents((prev) => [...prev, event]);
       void refreshRun();
+      void queryClient.invalidateQueries({ queryKey: ["findings", runId] });
     };
     es.addEventListener("end", () => {
       clearHint();
@@ -54,6 +55,7 @@ export function useRunEvents(runId: string) {
       setConnection("ended");
       void refreshRun();
       void queryClient.invalidateQueries({ queryKey: ["files", runId] });
+      void queryClient.invalidateQueries({ queryKey: ["findings", runId] });
     });
     es.onerror = () => {
       if (es.readyState === EventSource.CLOSED) {

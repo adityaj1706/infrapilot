@@ -48,7 +48,7 @@ from app.runs.steps import (
     error,
 )
 from app.sandbox.runner import SANDBOX_TIMEOUT_S, run_sandbox
-from app.spec.parser import parse_prompt
+from app.spec.parser import parse_prompt_detailed
 
 log = logging.getLogger("app.runs.worker")
 
@@ -334,7 +334,7 @@ def build_parser() -> argparse.ArgumentParser:
 def make_parse(settings: Settings) -> ParseFn:
     """The real parser bound to the configured client. Raises LLMConfigError."""
     client, fallback = make_clients(settings)
-    return functools.partial(parse_prompt, client=client, fallback=fallback,
+    return functools.partial(parse_prompt_detailed, client=client, fallback=fallback,
                              deadline_s=settings.llm_deadline_s)
 
 

@@ -90,7 +90,10 @@ The worker's PARSING step turns the prompt into an `InfraSpec` with Gemini
 (`gemini-3.6-flash` by default, set with `LLM_MODEL`). Put a free key from
 Google AI Studio in `.env` as `LLM_API_KEY`. With `LLM_PROVIDER=gemini` and no
 key, the worker refuses to start. `LLM_PROVIDER=fake` needs no key and parses
-every prompt to a fixed demo spec. A whole parse gets one time budget (`LLM_DEADLINE_S`,
+every prompt to a fixed demo spec; `LLM_FAKE_SPEC=<path to a spec JSON>` (fake only)
+replaces it, e.g. `tests/fixtures/demo/repair-demo.json` to show a repair and a user
+decision. The `parsed` event names the model that answered (`fake` for the fake
+provider, with `(fallback)` when the fallback answered). A whole parse gets one time budget (`LLM_DEADLINE_S`,
 default 60 s), and `LLM_FALLBACK_MODEL` (optional) is tried once if the main
 model keeps failing.
 

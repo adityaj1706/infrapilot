@@ -1,4 +1,5 @@
 import type { components } from "../api/schema";
+import { describePath, patchChange, patchSentence, stopReasonWords } from "./repairWords";
 import { type Tone, isRunStatus, statusBadge } from "./status";
 
 export type RunEvent = components["schemas"]["RunEventOut"];
@@ -30,8 +31,9 @@ function statusLabel(s: string | null): string {
   return isRunStatus(s) ? statusBadge(s).label : s; // an unknown status shows its raw name
 }
 
-/** One run_events row as a timeline line. Pure: the time is formatted by the component. */
-export function formatEvent(event: RunEvent): TimelineEntry {
+/** One run_events row as a timeline line. Pure: the time is formatted by the component.
+ * `spec` (the run's current spec) only supplies component names for repair entries. */
+export function formatEvent(event: RunEvent, spec?: Record<string, unknown> | null): TimelineEntry {
   const p = event.payload;
   switch (event.type) {
     case "created":
@@ -55,8 +57,31 @@ export function formatEvent(event: RunEvent): TimelineEntry {
         plural(num(p, "assumptions"), "assumption"),
         `${num(p, "unsupported")} unsupported`,
       ];
-      return { title: "Request parsed", detail: parts.join(", "), tone: "neutral" };
+      const model = str(p, "model");
+      const by = model === null ? "" : `Parsed by ${model}${p.fallback === true ? " (fallback)" : ""}. `;
+      return { title: "Request parsed", detail: by + parts.join(", "), tone: "neutral" };
     }
+    case "repair": {
+      const path = str(p, "path");
+      if (path === null) break;
+      const check = str(p, "finding");
+      const suffix = check ? ` (${check})` : "";
+      const change = patchChange(path, p.from, p.to, spec);
+      const attempt = `attempt ${num(p, "attempt")}`;
+      const by = str(p, "by") === "llm" ? "by the LLM" : "by a rule";
+      if (p.applied === true) {
+        return { title: patchSentence(path, p.to, spec) + suffix, detail: `${change}, ${by}, ${attempt}`, tone: "ok" };
+      }
+      const { component, field } = describePath(path, spec);
+      const why = str(p, "why") === "locked_by_user" ? "you stated this value, so it is your decision" : (str(p, "why") ?? "refused");
+      return { title: `Kept your ${field} for ${component}${suffix}`, detail: `rule wanted ${change}; ${why} (${attempt})`, tone: "muted" };
+    }
+    case "repair_stopped":
+      return {
+        title: `Repair stopped: ${stopReasonWords(p.reason)}`,
+        detail: `after attempt ${num(p, "attempt")}`,
+        tone: "muted",
+      };
     case "cancel_requested":
       return { title: "Cancel requested", detail: `while ${statusLabel(str(p, "status"))}`, tone: "muted" };
     case "recovered":
@@ -65,9 +90,8 @@ export function formatEvent(event: RunEvent): TimelineEntry {
         detail: `restarting ${statusLabel(str(p, "status"))} (recovery ${num(p, "recovery")})`,
         tone: "bad",
       };
-    default: {
-      const raw = JSON.stringify(p);
-      return { title: event.type, detail: raw.length > 200 ? raw.slice(0, 199) + "…" : raw, tone: "neutral" };
-    }
   }
+  // Unknown types, and known ones whose payload lacks what the entry needs.
+  const raw = JSON.stringify(p);
+  return { title: event.type, detail: raw.length > 200 ? raw.slice(0, 199) + "…" : raw, tone: "neutral" };
 }

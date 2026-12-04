@@ -21,6 +21,7 @@ from app.spec.parser import (
     LLMUnavailable,
     llm_schema,
     parse_prompt,
+    parse_prompt_detailed,
     wrap_prompt,
 )
 
@@ -192,11 +193,53 @@ def view(prompt="p") -> RunView:
     return RunView(id=uuid.uuid4(), status=S.PARSING, prompt=prompt, spec=None, attempt_count=0)
 
 
-def step(script):
-    client = FakeLLMClient(script)
-    ctx = StepContext(parse=lambda p: parse_prompt(p, client, sleep=lambda s: None),
+def step(script, fallback_script=None):
+    client = FakeLLMClient(script, model="primary-model")
+    fallback = FakeLLMClient(fallback_script, model="fallback-model") if fallback_script else None
+    ctx = StepContext(parse=lambda p: parse_prompt_detailed(p, client, fallback=fallback,
+                                                            sleep=lambda s: None),
                       sandbox=None, sandbox_timeout_s=1)
     return parsing(ctx, None, view())
+
+
+class Conn:  # records what write() would store
+    def __init__(self):
+        self.stmts = []
+
+    def execute(self, stmt):
+        self.stmts.append(stmt.compile().params)
+
+
+def written(o) -> list[dict]:
+    conn = Conn()
+    o.write(conn)
+    return conn.stmts
+
+
+def parsed_payload(o) -> dict:
+    return next(p for p in written(o) if p.get("type") == "parsed")["payload"]
+
+
+def test_parsed_event_names_the_primary_model():
+    p = parsed_payload(step([out(BUCKET)]))
+    assert (p["model"], p["fallback"]) == ("primary-model", False)
+
+
+def test_parsed_event_names_the_fallback_model_when_it_answered():
+    p = parsed_payload(step([LLMTransientError(503)] * 3, fallback_script=[out(BUCKET)]))
+    assert (p["model"], p["fallback"]) == ("fallback-model", True)
+
+
+def test_parsed_event_names_the_reask_answerer():
+    # the primary's first answer is invalid; it times out on the re-ask, so the fallback's output is used
+    o = step([out(BAD_NAME)] + [LLMTransientError(503)] * 3, fallback_script=[out(BUCKET)])
+    assert parsed_payload(o)["model"] == "fallback-model"
+
+
+def test_a_stub_returning_a_bare_spec_records_no_model():
+    ctx = StepContext(parse=lambda p: InfraSpec.model_validate(BUCKET), sandbox=None, sandbox_timeout_s=1)
+    p = parsed_payload(parsing(ctx, None, view()))
+    assert (p["model"], p["fallback"]) == (None, False)
 
 
 def test_step_valid_goes_to_generating():
@@ -232,21 +275,13 @@ def test_step_partial_unsupported_continues_and_keeps_the_list():
     o = step([out(partial)])
     assert o.next_status == S.GENERATING and o.error is None
 
-    class Conn:  # records what write() would store
-        def __init__(self):
-            self.stmts = []
-
-        def execute(self, stmt):
-            self.stmts.append(stmt.compile().params)
-
-    conn = Conn()
-    o.write(conn)
-    stored = next(p for p in conn.stmts if "spec" in p)
+    stmts = written(o)
+    stored = next(p for p in stmts if "spec" in p)
     assert stored["spec"]["unsupported"] == [{"request": "CDN", "reason": "not supported"}]
     assert stored["explicit_paths"] == ["/buckets/0/name"]
-    event = next(p for p in conn.stmts if p.get("type") == "parsed")
+    event = next(p for p in stmts if p.get("type") == "parsed")
     assert event["payload"] == {"services": 0, "databases": 0, "buckets": 1, "assumptions": 1,
-                                "unsupported": 1}
+                                "unsupported": 1, "model": "primary-model", "fallback": False}
 
 
 # --- stated values are kept, even insecure ones ------------------------------------------------

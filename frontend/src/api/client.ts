@@ -6,6 +6,7 @@ export type ProjectOut = Schemas["ProjectOut"];
 export type RunAccepted = Schemas["RunAccepted"];
 export type RunOut = Schemas["RunOut"];
 export type RunFiles = Schemas["RunFiles"];
+export type RunFindings = Schemas["RunFindings"];
 export type CancelResult = Schemas["CancelResult"];
 type ErrorBody = Schemas["ErrorBody"];
 
@@ -64,7 +65,10 @@ export const api = {
       headers: { "Idempotency-Key": idempotencyKey },
     }),
   getRun: (runId: string) => request<RunOut>(`/runs/${encodeURIComponent(runId)}`),
-  getFiles: (runId: string) => request<RunFiles>(`/runs/${encodeURIComponent(runId)}/files`),
+  getFiles: (runId: string, attempt?: number) =>
+    request<RunFiles>(`/runs/${encodeURIComponent(runId)}/files${attempt ? `?attempt=${attempt}` : ""}`),
+  getFindings: (runId: string, attempt?: number) =>
+    request<RunFindings>(`/runs/${encodeURIComponent(runId)}/findings${attempt ? `?attempt=${attempt}` : ""}`),
   cancelRun: (runId: string) => request<CancelResult>(`/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }),
   eventsUrl: (runId: string) => `${API_BASE}/runs/${encodeURIComponent(runId)}/events`,
 };
