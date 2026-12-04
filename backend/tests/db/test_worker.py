@@ -660,7 +660,7 @@ class ScriptedSandbox:
 
 def insecure_spec(**over) -> InfraSpec:
     data = {"name": "demo", "region": "us-east-1", "environment": "dev",
-            "network": {"nat_gateway": "none"}, "buckets": [{"name": "assets", "encryption": False}]}
+            "network": {"nat_gateway": "none"}, "buckets": [{"name": "assets", "versioning": False}]}
     data.update(over)
     return InfraSpec.model_validate(data)
 
@@ -686,23 +686,23 @@ def test_insecure_defaults_are_repaired_in_the_timeline(committed_engine):
     eng = committed_engine
     run_id = new_run(eng)
     sandbox = ScriptedSandbox(
-        checkov_report(("CKV_AWS_19", "aws_s3_bucket.assets")),  # attempt 1: encryption off
+        checkov_report(("CKV_AWS_21", "aws_s3_bucket.assets")),  # attempt 1: versioning off
         checkov_report(),                                        # attempt 2: clean
     )
     run = run_with(eng, run_id, insecure_spec(), sandbox)
 
     assert run.status == "READY" and run.error is None and run.attempt_count == 2
-    assert run.spec["buckets"][0]["encryption"] is True  # the repair changed the spec
+    assert run.spec["buckets"][0]["versioning"] is True  # the repair changed the spec
     assert status_events(eng, run_id) == [
         ("QUEUED", "PARSING"), ("parsed",), ("PARSING", "GENERATING"), ("GENERATING", "VALIDATING"),
         ("VALIDATING", "REPAIRING"), ("repair",), ("REPAIRING", "GENERATING"),
         ("GENERATING", "VALIDATING"), ("VALIDATING", "ESTIMATING"), ("ESTIMATING", "READY"),
     ]
     assert attempt_row(eng, run_id, 1).patches == [{
-        "attempt": 1, "path": "/buckets/0/encryption", "from": False, "to": True,
-        "by": "rule", "finding": "CKV_AWS_19", "applied": True}]
+        "attempt": 1, "path": "/buckets/0/versioning", "from": False, "to": True,
+        "by": "rule", "finding": "CKV_AWS_21", "applied": True}]
     assert attempt_row(eng, run_id, 2).findings == []  # the next attempt validated clean
-    assert [e["path"] for e in repair_events(eng, run_id)] == ["/buckets/0/encryption"]
+    assert [e["path"] for e in repair_events(eng, run_id)] == ["/buckets/0/versioning"]
 
 
 def test_locked_field_becomes_a_user_decision(committed_engine):
@@ -710,7 +710,7 @@ def test_locked_field_becomes_a_user_decision(committed_engine):
     run_id = new_run(eng)
     spec = insecure_spec(buckets=[{"name": "site", "public_read": True}],
                          explicit=["/buckets/0/public_read"])
-    sandbox = ScriptedSandbox(checkov_report(("CKV_AWS_53", "aws_s3_bucket_public_access_block.site")))
+    sandbox = ScriptedSandbox(checkov_report(("CKV_AWS_56", "aws_s3_bucket_public_access_block.site")))
     run = run_with(eng, run_id, spec, sandbox)
 
     assert run.status == "READY" and run.attempt_count == 1  # no second attempt: nothing to apply
@@ -719,7 +719,7 @@ def test_locked_field_becomes_a_user_decision(committed_engine):
     assert attempt_findings(eng, run_id)[0]["decision"]["kind"] == "locked_by_user"  # recorded, not derived
     assert attempt_row(eng, run_id, 1).patches == [{
         "attempt": 1, "path": "/buckets/0/public_read", "from": True, "to": False, "by": "rule",
-        "finding": "CKV_AWS_53", "applied": False, "why": "locked_by_user"}]
+        "finding": "CKV_AWS_56", "applied": False, "why": "locked_by_user"}]
     seq = status_events(eng, run_id)
     assert ("VALIDATING", "REPAIRING") in seq and ("REPAIRING", "ESTIMATING") in seq
     assert len(repair_events(eng, run_id)) == 1
@@ -728,23 +728,23 @@ def test_locked_field_becomes_a_user_decision(committed_engine):
 def test_loop_stops_at_three_attempts_and_reaches_ready_with_open_findings(committed_engine):
     eng = committed_engine
     run_id = new_run(eng)
-    spec = insecure_spec(buckets=[{"name": "assets", "encryption": False, "versioning": False,
-                                   "public_read": True}])
+    spec = insecure_spec(buckets=[{"name": "assets", "versioning": False, "public_read": True}],
+                         databases=[{"name": "main", "backup_days": 0}])
     # Fixable count drops 2 -> 1 across the repairs (progress), then the cap stops attempt 3.
     sandbox = ScriptedSandbox(
-        checkov_report(("CKV_AWS_19", "aws_s3_bucket.assets"),
+        checkov_report(("CKV_AWS_133", "aws_db_instance.main"),
                        ("CKV_AWS_21", "aws_s3_bucket.assets")),               # attempt 1: 2 fixable
-        checkov_report(("CKV_AWS_53", "aws_s3_bucket_public_access_block.assets")),  # attempt 2: 1
-        checkov_report(("CKV_AWS_19", "aws_s3_bucket.assets")),               # attempt 3: still 1
+        checkov_report(("CKV_AWS_56", "aws_s3_bucket_public_access_block.assets")),  # attempt 2: 1
+        checkov_report(("CKV_AWS_21", "aws_s3_bucket.assets")),               # attempt 3: still 1
     )
     run = run_with(eng, run_id, spec, sandbox)
 
     assert run.status == "READY" and run.attempt_count == 3
     # all three independent fixes were applied along the way
-    assert run.spec["buckets"][0] == {**run.spec["buckets"][0], "encryption": True,
-                                      "versioning": True, "public_read": False}
+    assert run.spec["buckets"][0] == {**run.spec["buckets"][0], "versioning": True, "public_read": False}
+    assert run.spec["databases"][0]["backup_days"] == 7
     third = attempt_row(eng, run_id, 3).findings
-    assert [f["check_id"] for f in third] == ["CKV_AWS_19"]
+    assert [f["check_id"] for f in third] == ["CKV_AWS_21"]
     assert third[0]["finding_class"] == "auto_fix"  # left open: the cap, not cleanliness, stopped it
     assert third[0]["decision"] == {"kind": "repair_stopped",
                                     "detail": "Automatic repair stopped: attempt limit reached."}
@@ -759,18 +759,18 @@ def test_loop_stops_at_three_attempts_and_reaches_ready_with_open_findings(commi
 def test_no_progress_stops_the_loop_before_the_cap(committed_engine):
     eng = committed_engine
     run_id = new_run(eng)
-    spec = insecure_spec(buckets=[{"name": "assets", "encryption": False, "versioning": False}])
+    spec = insecure_spec(buckets=[{"name": "assets", "versioning": False, "public_read": True}])
     # Attempt 2 fixes a different field but the fixable count does not drop (1 -> 1):
     # no progress, so the loop stops and the attempt-2 patch is abandoned.
     sandbox = ScriptedSandbox(
-        checkov_report(("CKV_AWS_19", "aws_s3_bucket.assets")),  # attempt 1: encryption
-        checkov_report(("CKV_AWS_21", "aws_s3_bucket.assets")),  # attempt 2: versioning
+        checkov_report(("CKV_AWS_21", "aws_s3_bucket.assets")),  # attempt 1: versioning
+        checkov_report(("CKV_AWS_56", "aws_s3_bucket_public_access_block.assets")),  # attempt 2: public
     )
     run = run_with(eng, run_id, spec, sandbox)
 
     assert run.status == "READY" and run.attempt_count == 2
-    assert run.spec["buckets"][0]["encryption"] is True   # attempt-1 repair kept
-    assert run.spec["buckets"][0]["versioning"] is False  # attempt-2 patch abandoned (no progress)
+    assert run.spec["buckets"][0]["versioning"] is True   # attempt-1 repair kept
+    assert run.spec["buckets"][0]["public_read"] is True  # attempt-2 patch abandoned (no progress)
     assert attempt_row(eng, run_id, 2).patches == []      # nothing committed at the stopping attempt
     assert len(repair_events(eng, run_id)) == 1           # only attempt 1's repair
     seq = status_events(eng, run_id)
@@ -784,7 +784,7 @@ def stop_events(engine, run_id):
             events.c.run_id == run_id, events.c.type == "repair_stopped").order_by(events.c.id)).all()
 
 
-PUBLIC_DOCS = ("CKV_AWS_53", "aws_s3_bucket_public_access_block.pubdocs")
+PUBLIC_DOCS = ("CKV_AWS_56", "aws_s3_bucket_public_access_block.pubdocs")
 
 
 def test_locked_finding_stays_a_user_decision_when_the_cap_stops_the_loop(committed_engine):
@@ -793,13 +793,14 @@ def test_locked_finding_stays_a_user_decision_when_the_cap_stops_the_loop(commit
     eng = committed_engine
     run_id = new_run(eng)
     spec = insecure_spec(buckets=[{"name": "pubdocs", "public_read": True},
-                                  {"name": "betadata", "encryption": False, "versioning": False},
-                                  {"name": "gammadata", "encryption": False, "versioning": False}],
+                                  {"name": "betadata", "versioning": False, "public_read": True},
+                                  {"name": "gammadata", "versioning": False, "public_read": True}],
                          explicit=["/buckets/0/public_read"])
     sandbox = ScriptedSandbox(
-        checkov_report(PUBLIC_DOCS, ("CKV_AWS_19", "aws_s3_bucket.betadata"),
-                       ("CKV_AWS_21", "aws_s3_bucket.betadata"), ("CKV_AWS_19", "aws_s3_bucket.gammadata")),
-        checkov_report(PUBLIC_DOCS, ("CKV_AWS_21", "aws_s3_bucket.gammadata")),
+        checkov_report(PUBLIC_DOCS, ("CKV_AWS_21", "aws_s3_bucket.betadata"),
+                       ("CKV_AWS_56", "aws_s3_bucket_public_access_block.betadata"),
+                       ("CKV_AWS_21", "aws_s3_bucket.gammadata")),
+        checkov_report(PUBLIC_DOCS, ("CKV_AWS_56", "aws_s3_bucket_public_access_block.gammadata")),
         checkov_report(PUBLIC_DOCS),
     )
     run = run_with(eng, run_id, spec, sandbox)
@@ -808,7 +809,7 @@ def test_locked_finding_stays_a_user_decision_when_the_cap_stops_the_loop(commit
     assert run.spec["buckets"][0]["public_read"] is True  # the user's choice is kept
     third = attempt_row(eng, run_id, 3).findings
     assert [(f["check_id"], f["finding_class"], f["severity"]) for f in third] == [
-        ("CKV_AWS_53", "needs_user", "high")]
+        ("CKV_AWS_56", "needs_user", "high")]
     assert stop_events(eng, run_id) == [{"attempt": 3, "reason": "cap"}]
 
 
@@ -819,20 +820,20 @@ def test_a_locked_finding_does_not_stop_a_repair_that_made_progress(committed_en
     eng = committed_engine
     run_id = new_run(eng)
     spec = insecure_spec(buckets=[{"name": "pubdocs", "public_read": True},
-                                  {"name": "betadata", "encryption": False, "versioning": False},
-                                  {"name": "gammadata", "encryption": False}],
+                                  {"name": "betadata", "versioning": False, "public_read": True},
+                                  {"name": "gammadata", "versioning": False}],
                          explicit=["/buckets/0/public_read"])
     extra = [PUBLIC_DOCS] if locked else []
     sandbox = ScriptedSandbox(
-        checkov_report(*extra, ("CKV_AWS_19", "aws_s3_bucket.betadata"),
-                       ("CKV_AWS_21", "aws_s3_bucket.betadata")),       # 2 fixable
-        checkov_report(*extra, ("CKV_AWS_19", "aws_s3_bucket.gammadata")),  # 1 fixable: progress
+        checkov_report(*extra, ("CKV_AWS_21", "aws_s3_bucket.betadata"),
+                       ("CKV_AWS_56", "aws_s3_bucket_public_access_block.betadata")),  # 2 fixable
+        checkov_report(*extra, ("CKV_AWS_21", "aws_s3_bucket.gammadata")),  # 1 fixable: progress
         checkov_report(*extra),
     )
     run = run_with(eng, run_id, spec, sandbox)
 
     assert run.attempt_count == 3
-    assert run.spec["buckets"][2]["encryption"] is True
+    assert run.spec["buckets"][2]["versioning"] is True
 
 
 @pytest.mark.parametrize(("environment", "expected"),

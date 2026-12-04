@@ -113,6 +113,10 @@ REPAIRING (`app/findings/repair.py`), the one place that applies the user lock
 (locked -> `needs_user`) and decides to stop: `repair_stopped` event with
 `cap` (3 attempts), `no_progress`, `no_patch` or `cycle`. Each applied or
 locked patch writes a `repair` event. No LLM repair (`llm_fix` stays open).
+Every `auto_fix` rule is proven live by `tests/integration/test_rule_liveness_docker.py`
+(fires on its problem spec, cleared by its fix); checks that cannot fire on the
+templates are in `rules.RETIRED` with a reason. The parser appends an SSE-S3 note to
+`assumptions` for any bucket with `encryption: false` (`add_notes`).
 Each finding records its `reason` and `decision` when classified, locked or stopped;
 `GET /runs/{id}/findings?attempt=N` adds `validated` (scan completed), `fixed` (linked to an
 applied patch) and `no_longer_reported` (`app/findings/report.py`).

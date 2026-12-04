@@ -16,9 +16,11 @@ from app.spec.models import InfraSpec
 from app.spec.parser import (
     MAX_ATTEMPTS_PER_ASK,
     SCHEMA,
+    SSE_DEFAULT_NOTE,
     SYSTEM_PROMPT,
     LLMInvalidOutput,
     LLMUnavailable,
+    add_notes,
     llm_schema,
     parse_prompt,
     parse_prompt_detailed,
@@ -42,6 +44,41 @@ class Sleeps(list):
 def run(script, prompt="a bucket for invoices"):
     client, sleeps = FakeLLMClient(script), Sleeps()
     return parse_prompt(prompt, client, sleep=sleeps), client, sleeps
+
+
+# --- fixed notes: encryption: false is still encrypted (SSE-S3) ------------------------
+
+def with_buckets(*buckets: dict, assumptions: list[str] | None = None) -> dict:
+    return {**BUCKET, "buckets": list(buckets), "explicit": [],
+            "assumptions": assumptions if assumptions is not None else BUCKET["assumptions"]}
+
+
+def test_encryption_off_adds_the_sse_note_after_the_models_assumptions():
+    spec, _, _ = run([out(with_buckets({"name": "logs", "encryption": False}))])
+    assert spec.assumptions == ["Region not stated; used us-east-1",
+                                f"Bucket logs has encryption: false. {SSE_DEFAULT_NOTE}"]
+    assert spec.buckets[0].encryption is False  # the value is the model's; only a note is added
+
+
+def test_one_note_names_every_unencrypted_bucket():
+    spec = add_notes(InfraSpec.model_validate(with_buckets(
+        {"name": "logs", "encryption": False}, {"name": "media"}, {"name": "raw", "encryption": False})))
+    assert spec.assumptions[1:] == [f"Buckets logs, raw have encryption: false. {SSE_DEFAULT_NOTE}"]
+
+
+def test_no_note_when_every_bucket_states_encryption():
+    # failing input for the tests above: the default (encryption on) adds nothing
+    spec, _, _ = run([out(BUCKET)])
+    assert spec.assumptions == BUCKET["assumptions"]
+
+
+def test_note_is_idempotent_and_fits_under_the_cap():
+    full = [f"assumption {i}" for i in range(20)]  # InfraSpec allows at most 20
+    spec = add_notes(InfraSpec.model_validate(with_buckets({"name": "logs", "encryption": False},
+                                                           assumptions=full)))
+    assert len(spec.assumptions) == 20 and spec.assumptions[-1].endswith(SSE_DEFAULT_NOTE)
+    assert spec.assumptions[:19] == full[:19]
+    assert add_notes(spec) == spec
 
 
 # --- validation and re-ask ---------------------------------------------------------------
@@ -298,7 +335,10 @@ INSECURE = {
 def test_stated_insecure_values_pass_through_unchanged():
     spec, client, _ = run([out(INSECURE)])
     assert len(client.calls) == 1  # accepted as is: no re-ask
-    assert spec == InfraSpec.model_validate(INSECURE)  # the parser rewrote nothing
+    stated = InfraSpec.model_validate(INSECURE)
+    # the parser rewrote no value; it only appended the SSE-S3 note for encryption: false
+    assert spec.model_dump(exclude={"assumptions"}) == stated.model_dump(exclude={"assumptions"})
+    assert spec.assumptions[:-1] == stated.assumptions and spec.assumptions[-1].endswith(SSE_DEFAULT_NOTE)
     b, d = spec.buckets[0], spec.databases[0]
     assert (b.public_read, b.encryption, b.versioning) == (True, False, False)
     assert (d.deletion_protection, d.backup_days) == (False, 0)

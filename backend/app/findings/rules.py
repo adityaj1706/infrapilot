@@ -33,17 +33,12 @@ class Rule:
 # user stated that field explicitly, the requirement lock turns the finding
 # into a user decision instead (for example a bucket the user asked to make public).
 RULES: dict[str, Rule] = {
-    # --- buckets: fixable through /buckets/N/{encryption,versioning,public_read}
-    "CKV_AWS_19": Rule(C.AUTO_FIX, "high", "encryption at rest off: set encryption = true"),
+    # --- buckets: fixable through /buckets/N/{versioning,public_read}
     "CKV_AWS_21": Rule(C.AUTO_FIX, "medium", "versioning off: set versioning = true"),
-    "CKV_AWS_53": Rule(C.AUTO_FIX, "high", "public ACLs not blocked: set public_read = false"),
     "CKV_AWS_54": Rule(C.AUTO_FIX, "high", "public policy not blocked: set public_read = false"),
-    "CKV_AWS_55": Rule(C.AUTO_FIX, "high", "public ACLs not ignored: set public_read = false"),
     "CKV_AWS_56": Rule(C.AUTO_FIX, "high", "public buckets not restricted: set public_read = false"),
     "CKV2_AWS_6": Rule(C.AUTO_FIX, "high", "no full public access block: set public_read = false"),
     "CKV_AWS_70": Rule(C.AUTO_FIX, "high", "bucket policy allows any principal: set public_read = false"),
-    "CKV_AWS_20": Rule(C.AUTO_FIX, "high", "public READ ACL: set public_read = false"),
-    "CKV_AWS_57": Rule(C.AUTO_FIX, "high", "public WRITE ACL: set public_read = false"),
     # --- databases: fixable through /databases/N/{backup_days,deletion_protection}
     "CKV_AWS_133": Rule(C.AUTO_FIX, "medium", "no backups: set backup_days above 0"),
     "CKV_AWS_293": Rule(C.AUTO_FIX, "medium", "deletion protection off: set deletion_protection = true"),
@@ -101,6 +96,21 @@ RULES: dict[str, Rule] = {
                          "access uses the RDS-managed master password, not IAM authentication"),
     "CKV_AWS_226": Rule(C.ACCEPTED_BASELINE, "low",
                          "the engine version is pinned on purpose; minor upgrades are the user's call"),
+}
+
+# Checks that were `auto_fix` rules but can never fire on our templates, for
+# any spec (verified against Checkov 3.4.11 by
+# tests/integration/test_rule_liveness_docker.py). They are not in RULES, so
+# they classify nothing; if one ever fires (a template or Checkov change), it
+# arrives as `llm_fix` and that test fails, saying which rule to restore.
+RETIRED: dict[str, str] = {
+    "CKV_AWS_19": "passes any bucket without an explicit encryption configuration, since S3 "
+                  "encrypts every new object with SSE-S3 by default; encryption = false only "
+                  "omits that configuration, so the check cannot fail on our templates",
+    "CKV_AWS_20": "inspects a bucket ACL; the templates never set one",
+    "CKV_AWS_57": "inspects a bucket ACL; the templates never set one",
+    "CKV_AWS_53": "the templates set block_public_acls = true for every bucket, public or not",
+    "CKV_AWS_55": "the templates set ignore_public_acls = true for every bucket, public or not",
 }
 
 NO_RULE = Rule(C.LLM_FIX, "medium", "no rule for this check")

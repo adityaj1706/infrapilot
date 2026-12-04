@@ -220,7 +220,7 @@ class ResultSandbox:
 def run_two_attempts(client, engine, second) -> str:
     """Attempt 1 has an auto_fix finding (repaired); attempt 2's sandbox result is `second`."""
     run_id = submit(client, new_project(client)).json()["run_id"]
-    sandbox = ResultSandbox(with_checkov(checkov_report(("CKV_AWS_19", "aws_s3_bucket.uploads"))), second)
+    sandbox = ResultSandbox(with_checkov(checkov_report(("CKV_AWS_21", "aws_s3_bucket.uploads"))), second)
     assert Worker(engine, parse=lambda p: REPAIR_SPEC, sandbox=sandbox).run_once()
     return run_id
 
@@ -247,22 +247,22 @@ def test_a_completed_second_scan_does_fix(client, committed_engine):
     run_id = run_two_attempts(client, committed_engine, passing())
     latest = client.get(f"/api/runs/{run_id}/findings").json()
     assert latest["validated"] is True
-    assert [x["finding"]["check_id"] for x in latest["fixed"]] == ["CKV_AWS_19"]
+    assert [x["finding"]["check_id"] for x in latest["fixed"]] == ["CKV_AWS_21"]
 
 
 REPAIR_SPEC = InfraSpec.model_validate({
     "name": "demo", "network": {"nat_gateway": "none"},
-    "buckets": [{"name": "uploads", "encryption": False},
+    "buckets": [{"name": "uploads", "versioning": False},
                 {"name": "site", "public_read": True}],
     "explicit": ["/buckets/1/public_read"],
 })
 
 
 def repaired_run(client, engine) -> str:
-    """Attempt 1: encryption off (fixed by repair) and a locked public bucket; attempt 2: only the lock."""
+    """Attempt 1: versioning off (fixed by repair) and a locked public bucket; attempt 2: only the lock."""
     run_id = submit(client, new_project(client)).json()["run_id"]
-    locked = ("CKV_AWS_53", "aws_s3_bucket_public_access_block.site")
-    sandbox = ScriptedSandbox(checkov_report(("CKV_AWS_19", "aws_s3_bucket.uploads"), locked),
+    locked = ("CKV_AWS_56", "aws_s3_bucket_public_access_block.site")
+    sandbox = ScriptedSandbox(checkov_report(("CKV_AWS_21", "aws_s3_bucket.uploads"), locked),
                               checkov_report(locked))
     assert Worker(engine, parse=lambda p: REPAIR_SPEC, sandbox=sandbox).run_once()
     return run_id
@@ -272,29 +272,27 @@ def test_fixed_by_repair_and_recorded_decisions(client, committed_engine):
     run_id = repaired_run(client, committed_engine)
     run = client.get(f"/api/runs/{run_id}").json()
     assert run["status"] == "READY" and [a["attempt_no"] for a in run["attempts"]] == [1, 2]
-    assert run["repairs"] == [{"attempt": 1, "path": "/buckets/0/encryption", "from_value": False,
-                               "to_value": True, "by": "rule", "finding": "CKV_AWS_19"}]
+    assert run["repairs"] == [{"attempt": 1, "path": "/buckets/0/versioning", "from_value": False,
+                               "to_value": True, "by": "rule", "finding": "CKV_AWS_21"}]
 
     latest = client.get(f"/api/runs/{run_id}/findings").json()
     assert latest["attempt"] == 2 and latest["validated"] is True
     [open_] = latest["findings"]
-    assert open_["check_id"] == "CKV_AWS_53" and open_["finding_class"] == "needs_user"
+    assert open_["check_id"] == "CKV_AWS_56" and open_["finding_class"] == "needs_user"
     assert open_["decision"]["kind"] == "locked_by_user"
     [fixed] = latest["fixed"]
-    assert fixed["finding"]["check_id"] == "CKV_AWS_19"
+    assert fixed["finding"]["check_id"] == "CKV_AWS_21"
     assert (fixed["last_seen_attempt"], fixed["fixed_in_attempt"]) == (1, 2)
-    assert fixed["patch"]["path"] == "/buckets/0/encryption"
+    assert fixed["patch"]["path"] == "/buckets/0/versioning"
     # failing input: the first attempt has nothing fixed yet
     assert client.get(f"/api/runs/{run_id}/findings?attempt=1").json()["fixed"] == []
 
 
 LOCKED_CASES = [  # (spec, explicit path, auto_fix check, resource) for every tunable rule field
-    ({"buckets": [{"name": "data", "encryption": False}]}, "/buckets/0/encryption",
-     "CKV_AWS_19", "aws_s3_bucket.data"),
     ({"buckets": [{"name": "data", "versioning": False}]}, "/buckets/0/versioning",
      "CKV_AWS_21", "aws_s3_bucket.data"),
     ({"buckets": [{"name": "data", "public_read": True}]}, "/buckets/0/public_read",
-     "CKV_AWS_53", "aws_s3_bucket_public_access_block.data"),
+     "CKV_AWS_56", "aws_s3_bucket_public_access_block.data"),
     ({"databases": [{"name": "main", "backup_days": 0}]}, "/databases/0/backup_days",
      "CKV_AWS_133", "aws_db_instance.main"),
     ({"databases": [{"name": "main", "deletion_protection": False}]}, "/databases/0/deletion_protection",
@@ -339,11 +337,11 @@ def _pointer(doc, path):
 def test_a_later_rule_table_change_does_not_alter_an_old_runs_reasons(client, committed_engine, monkeypatch):
     run_id = repaired_run(client, committed_engine)
     before = client.get(f"/api/runs/{run_id}/findings").json()
-    monkeypatch.setitem(rules.RULES, "CKV_AWS_53", rules.Rule(FindingClass.NEEDS_USER, "high", "changed"))
+    monkeypatch.setitem(rules.RULES, "CKV_AWS_56", rules.Rule(FindingClass.NEEDS_USER, "high", "changed"))
     monkeypatch.setattr(rules, "NO_AUTOMATIC_FIX", "changed")
     after = client.get(f"/api/runs/{run_id}/findings").json()
     assert after == before
-    assert after["findings"][0]["reason"] == "public ACLs not blocked: set public_read = false"
+    assert after["findings"][0]["reason"] == "public buckets not restricted: set public_read = false"
 
 
 def test_invalid_bodies_use_the_error_shape(client):

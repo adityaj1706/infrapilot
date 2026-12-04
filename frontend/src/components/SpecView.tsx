@@ -59,7 +59,7 @@ export function SpecView({ run }: { run: RunOut }) {
       )}
       {assumptions.length > 0 && (
         <section className="rounded border border-amber-300 bg-amber-50 p-3">
-          <h3 className="text-sm font-semibold text-amber-900">Assumptions the model made</h3>
+          <h3 className="text-sm font-semibold text-amber-900">Assumptions and notes</h3>
           <ul className="mt-1 list-disc pl-5 text-sm text-amber-900">
             {assumptions.map((a, i) => <li key={i}>{a}</li>)}
           </ul>
