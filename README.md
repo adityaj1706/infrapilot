@@ -191,8 +191,10 @@ at runtime.)
   labelled `infrapilot.infracost=1` and `infrapilot.run_id`. Its only
   environment variable from the worker is `INFRACOST_API_KEY`: no AWS, LLM or
   GitHub keys. Files go in and the JSON report comes out through the Docker
-  archive API. The key is never logged or stored; it is visible to anyone who
-  can run `docker inspect` on the host, who already controls Docker.
+  archive API. The key is never logged or stored, but it is in the
+  container's configuration, so anyone who can run `docker inspect` on the
+  host can read it. **Run the worker only on a host where Docker access is
+  trusted** (it is root-equivalent anyway, blueprint section 7).
 - **Data sent**: price queries (`POST /graphql`: resource types and the
   attributes that set a price, such as region, instance class and storage size),
   plus one usage event per run, described below. Update checks, Infracost Cloud

@@ -255,10 +255,13 @@ NO_LINK = {"size": 0, "linkTarget": ""}
         (tar_of("result.json", GOOD), {"size": 5, "linkTarget": ""}, "unexpected archive member"),
         (tar_of("result.json", b"x" * 10_000), {"size": 5, "linkTarget": ""}, "exceeds"),
         (b"not a tar" * 100, {"size": 10, "linkTarget": ""}, "unreadable"),
+        # Header says len(GOOD) bytes, the stream stops early: never a short read.
+        (tar_of("result.json", GOOD)[: 512 + len(GOOD) // 2], {"size": len(GOOD), "linkTarget": ""},
+         "unreadable"),
         (tar_of("result.json", GOOD), {"size": runner.MAX_RESULT_BYTES + 1, "linkTarget": ""}, "too large"),
     ],
     ids=["symlink-stat", "symlink-member", "directory", "fifo", "wrong-name", "extra-member",
-         "size-mismatch", "stream-over-bound", "garbage", "too-large"],
+         "size-mismatch", "stream-over-bound", "garbage", "truncated-data", "too-large"],
 )
 def test_read_result_rejects_unexpected_archives(archive, stat, match):
     c = FakeContainer(None, archive=archive, stat=stat)
