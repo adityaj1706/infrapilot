@@ -37,6 +37,11 @@ class Settings(BaseSettings):
     # (e.g. tests/fixtures/specs/repair-demo.json). Any other provider refuses it.
     llm_fake_spec: Path | None = None
 
+    # The Infracost dashboard's "CLI v0.1 token" (v0.10 CLI). Optional: without
+    # it every run records "Cost unavailable" and still reaches READY. Only the
+    # worker reads it, and only the cost container receives it.
+    infracost_api_key: SecretStr | None = None
+
 
 @lru_cache
 def get_settings() -> Settings:
