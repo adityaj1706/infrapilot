@@ -82,7 +82,8 @@ export interface paths {
         };
         /**
          * Get Findings
-         * @description The attempt's classified findings (newest attempt by default).
+         * @description The attempt's classified findings (newest attempt by default), and the
+         *     findings earlier attempts had that repair fixed by this one.
          */
         get: operations["get_findings_api_runs__run_id__findings_get"];
         put?: never;
@@ -131,6 +132,27 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /**
+         * AppliedPatch
+         * @description A repair patch that changed the spec (from `run_attempts.patches`).
+         */
+        AppliedPatch: {
+            /** Attempt */
+            attempt: number;
+            /** Path */
+            path: string;
+            /** From Value */
+            from_value: unknown;
+            /** To Value */
+            to_value: unknown;
+            /**
+             * By
+             * @enum {string}
+             */
+            by: "rule" | "llm";
+            /** Finding */
+            finding: string | null;
+        };
         /** AttemptSummary */
         AttemptSummary: {
             /** Attempt No */
@@ -152,6 +174,22 @@ export interface components {
             status: components["schemas"]["RunStatus"];
             /** Cancel Requested */
             cancel_requested: boolean;
+        };
+        /**
+         * Decision
+         * @description Why a finding is the user's to decide, recorded when it happened.
+         *
+         *     Stored with the finding so a later change to the rule table never
+         *     rewrites what an old run showed.
+         */
+        Decision: {
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "locked_by_user" | "prod_public_lb" | "no_automatic_fix" | "repair_stopped";
+            /** Detail */
+            detail: string;
         };
         /** ErrorBody */
         ErrorBody: {
@@ -208,12 +246,35 @@ export interface components {
              */
             message: string;
             finding_class: components["schemas"]["FindingClass"];
+            /** Reason */
+            reason?: string | null;
+            decision?: components["schemas"]["Decision"] | null;
         };
         /**
          * FindingClass
          * @enum {string}
          */
         FindingClass: "internal" | "auto_fix" | "llm_fix" | "needs_user" | "accepted_baseline";
+        /** FixedFinding */
+        FixedFinding: {
+            finding: components["schemas"]["Finding"];
+            /** Last Seen Attempt */
+            last_seen_attempt: number;
+            /** Fixed In Attempt */
+            fixed_in_attempt: number;
+            patch: components["schemas"]["AppliedPatch"];
+        };
+        /**
+         * GoneFinding
+         * @description Disappeared, but no applied patch targeted it: "no longer reported", never "fixed".
+         */
+        GoneFinding: {
+            finding: components["schemas"]["Finding"];
+            /** Last Seen Attempt */
+            last_seen_attempt: number;
+            /** Gone In Attempt */
+            gone_in_attempt: number;
+        };
         /** ProjectCreate */
         ProjectCreate: {
             /** Name */
@@ -295,8 +356,14 @@ export interface components {
         RunFindings: {
             /** Attempt */
             attempt: number | null;
+            /** Validated */
+            validated: boolean;
             /** Findings */
             findings: components["schemas"]["Finding"][];
+            /** Fixed */
+            fixed: components["schemas"]["FixedFinding"][];
+            /** No Longer Reported */
+            no_longer_reported: components["schemas"]["GoneFinding"][];
         };
         /** RunOut */
         RunOut: {
@@ -320,6 +387,8 @@ export interface components {
             attempt_count: number;
             /** Attempts */
             attempts: components["schemas"]["AttemptSummary"][];
+            /** Repairs */
+            repairs: components["schemas"]["AppliedPatch"][];
             /** Cost */
             cost: {
                 [key: string]: unknown;

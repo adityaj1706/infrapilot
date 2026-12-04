@@ -33,6 +33,9 @@ class Settings(BaseSettings):
     llm_deadline_s: float = 60.0  # the whole parse: retries, backoff, re-ask, fallback
     # Tried once when the primary model's retries end in transient errors. Unset = none.
     llm_fallback_model: str | None = None
+    # LLM_PROVIDER=fake only: a JSON file the fake returns instead of DEMO_SPEC
+    # (e.g. tests/fixtures/specs/repair-demo.json). Any other provider refuses it.
+    llm_fake_spec: Path | None = None
 
 
 @lru_cache

@@ -11,8 +11,10 @@ import re
 from typing import Any
 
 from app.findings.models import Finding, FindingClass
-from app.findings.rules import classify
+from app.findings.rules import classify, decision_for
 from app.sandbox.runner import SandboxResult
+
+INTERNAL_REASON = "the generated Terraform is wrong: a template bug, never repaired"
 
 
 class NormaliseError(ValueError):
@@ -76,6 +78,8 @@ def checkov_findings(stdout: str) -> list[Finding]:
                 file=_str(entry, "file_path", "checkov").lstrip("/"),
                 message=_str(entry, "check_name", "checkov"),
                 finding_class=rule.finding_class,
+                reason=rule.reason,
+                decision=decision_for(rule),
             ))
     return _unique(findings)
 
@@ -103,6 +107,7 @@ def validate_findings(stdout: str) -> list[Finding]:
             file=filename,
             message=f"{summary}: {detail}" if detail else summary,
             finding_class=FindingClass.INTERNAL,
+            reason=INTERNAL_REASON,
         ))
     return _unique(findings)
 
@@ -117,7 +122,8 @@ def fmt_findings(stdout: str, exit_code: int) -> list[Finding]:
     files = _FMT_FILE.findall(stdout) or [""]
     return [
         Finding(tool="terraform_fmt", check_id="fmt", severity="low", resource=f, file=f,
-                message="file is not in canonical format", finding_class=FindingClass.INTERNAL)
+                message="file is not in canonical format", finding_class=FindingClass.INTERNAL,
+                reason=INTERNAL_REASON)
         for f in dict.fromkeys(files)
     ]
 

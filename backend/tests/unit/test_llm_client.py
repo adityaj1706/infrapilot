@@ -129,8 +129,8 @@ def test_fallback_client_only_when_configured(monkeypatch, fallback, expected):
     monkeypatch.setattr(genai, "Client", lambda **kw: SimpleNamespace(models=None))
     primary, fb = make_clients(settings(llm_provider="gemini", llm_api_key=KEY,
                                         llm_fallback_model=fallback))
-    assert primary._model == "gemini-3.6-flash"
-    assert (fb._model if fb else None) == expected
+    assert primary.model == "gemini-3.6-flash"
+    assert (fb.model if fb else None) == expected
 
 
 def test_provider_error_text_never_reaches_logs_or_the_run_error(monkeypatch, caplog):
@@ -164,6 +164,33 @@ def test_fake_provider_needs_no_key_and_returns_demo_spec():
     client = make_client(settings(llm_provider="fake"))
     assert isinstance(client, FakeLLMClient)
     assert json.loads(client.generate_json("s", "u", {})) == DEMO_SPEC
+
+
+def test_fake_provider_is_named_fake():
+    assert make_client(settings(llm_provider="fake")).model == "fake"
+
+
+def test_fake_spec_file_replaces_the_demo_spec_and_is_still_named_fake(tmp_path):
+    f = tmp_path / "spec.json"
+    f.write_text('{"name": "from-file"}')
+    client = make_client(settings(llm_provider="fake", llm_fake_spec=f))
+    assert json.loads(client.generate_json("s", "u", {})) == {"name": "from-file"}
+    assert client.model == "fake"
+
+
+def test_fake_spec_needs_the_fake_provider(tmp_path):
+    with pytest.raises(LLMConfigError, match="LLM_PROVIDER=fake"):
+        make_clients(settings(llm_provider="gemini", llm_api_key=KEY, llm_fake_spec=tmp_path / "x.json"))
+
+
+def test_unreadable_fake_spec_is_a_config_error(tmp_path):
+    with pytest.raises(LLMConfigError, match="cannot be read"):
+        make_clients(settings(llm_provider="fake", llm_fake_spec=tmp_path / "missing.json"))
+
+
+def test_gemini_client_reports_its_model(monkeypatch):
+    client, _, _ = gemini(monkeypatch, "{}")
+    assert client.model == "gemini-test"
 
 
 def test_key_is_secret_in_settings_repr():

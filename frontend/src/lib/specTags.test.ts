@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { groupSpec, isExplicit, pointerToken, tagFor } from "./specTags";
+import { groupSpec, isExplicit, pointerToken, repairsByPath, tagFor } from "./specTags";
 
 const SPEC = {
   version: 1,
@@ -84,5 +84,44 @@ describe("groupSpec", () => {
     const db = groupSpec(SPEC, []).find((g) => g.title === "Database: orders")!;
     expect(db.fields.find((f) => f.label === "deletion_protection")!.value).toBe("false");
     expect(db.fields.find((f) => f.label === "backup_days")!.value).toBe("0");
+  });
+});
+
+const patch = (path: string, from_value: unknown, to_value: unknown, attempt = 1, finding = "CKV_AWS_19") =>
+  ({ attempt, path, from_value, to_value, by: "rule" as const, finding });
+
+describe("Changed by repair", () => {
+  const spec = { name: "x", buckets: [{ name: "uploads", encryption: true, versioning: true }] };
+  const field = (groups: ReturnType<typeof groupSpec>, pointer: string) =>
+    groups.flatMap((g) => g.fields).find((f) => f.pointer === pointer)!;
+
+  it("tags a repaired field with its old value, new value and finding", () => {
+    const groups = groupSpec(spec, [], repairsByPath([patch("/buckets/0/encryption", false, true)]));
+    const f = field(groups, "/buckets/0/encryption");
+    expect(f.tag).toBe("repaired");
+    expect(f.repair).toEqual({ from: false, to: true, finding: "CKV_AWS_19", attempt: 1 });
+    expect(f.conflict).toBe(false);
+    expect(field(groups, "/buckets/0/versioning").tag).toBe("assumed");
+  });
+
+  it("ranks repaired over asked over assumed", () => {
+    const repairs = repairsByPath([patch("/a", 1, 2)]);
+    expect(tagFor("/a", ["/a"], repairs)).toBe("repaired");
+    expect(tagFor("/b", ["/b"], repairs)).toBe("asked");
+    expect(tagFor("/c", [], repairs)).toBe("assumed");
+  });
+
+  it("flags a field that is both asked and repaired instead of hiding either", () => {
+    const groups = groupSpec(spec, ["/buckets/0"], repairsByPath([patch("/buckets/0/encryption", false, true)]));
+    const f = field(groups, "/buckets/0/encryption");
+    expect(f.tag).toBe("repaired");
+    expect(f.conflict).toBe(true);
+    // failing input: an asked field nobody repaired has no conflict
+    expect(field(groups, "/buckets/0/versioning")).toMatchObject({ tag: "asked", conflict: false });
+  });
+
+  it("keeps the first from and the last to when a field was repaired twice", () => {
+    const r = repairsByPath([patch("/x", 0, 1, 1, "A"), patch("/x", 1, 7, 2, "B")]).get("/x");
+    expect(r).toEqual({ from: 0, to: 7, finding: "B", attempt: 2 });
   });
 });

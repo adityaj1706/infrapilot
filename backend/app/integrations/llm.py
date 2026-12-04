@@ -44,6 +44,8 @@ class LLMConfigError(LLMError):
 
 
 class LLMClient(Protocol):
+    model: str  # the model name recorded in the run's "parsed" event
+
     def generate_json(self, system: str, user: str, schema: dict[str, Any], *,
                       timeout_s: float | None = None) -> str:
         """`timeout_s` caps this one call (the parser passes its remaining budget)."""
@@ -62,7 +64,7 @@ class GeminiClient:
         from google.genai import types
 
         self._types = types
-        self._model = model
+        self.model = model
         self._timeout_s = timeout_s
         # HttpOptions.timeout is in milliseconds.
         self._client = genai.Client(
@@ -84,7 +86,7 @@ class GeminiClient:
         )
         # `from None` everywhere: the SDK's exception text can echo the request.
         try:
-            response = self._client.models.generate_content(model=self._model, contents=user, config=config)
+            response = self._client.models.generate_content(model=self.model, contents=user, config=config)
             return response.text or ""
         except errors.APIError as exc:
             code = exc.code or 0
@@ -106,7 +108,8 @@ class FakeLLMClient:
     """
 
     def __init__(self, script: Iterable[str | Exception | Callable[[], str]] = (),
-                 default: str | None = None):
+                 default: str | None = None, model: str = "fake"):
+        self.model = model  # "fake" in the parsed event: a demo is never mistaken for a real parse
         self.script = list(script)
         self.default = default
         self.calls: list[dict[str, Any]] = []
@@ -130,9 +133,17 @@ class FakeLLMClient:
 def make_clients(settings: Settings) -> tuple[LLMClient, LLMClient | None]:
     """The primary client and, if LLM_FALLBACK_MODEL is set, a fallback client."""
     if settings.llm_provider == "fake":
+        if settings.llm_fake_spec is not None:
+            try:
+                text = settings.llm_fake_spec.read_text(encoding="utf-8")
+            except OSError as exc:
+                raise LLMConfigError(f"LLM_FAKE_SPEC cannot be read: {type(exc).__name__}") from None
+            return FakeLLMClient(default=text), None
         from app.runs.steps import DEMO_SPEC
 
         return FakeLLMClient(default=json.dumps(DEMO_SPEC)), None
+    if settings.llm_fake_spec is not None:
+        raise LLMConfigError("LLM_FAKE_SPEC only works with LLM_PROVIDER=fake")
     key = settings.llm_api_key.get_secret_value().strip() if settings.llm_api_key else ""
     if not key:
         raise LLMConfigError("LLM_PROVIDER=gemini needs LLM_API_KEY (set it in .env or the environment)")

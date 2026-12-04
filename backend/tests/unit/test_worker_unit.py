@@ -233,8 +233,9 @@ def test_worker_refuses_to_start_with_gemini_and_no_key(monkeypatch, caplog, key
 
 def test_worker_starts_with_fake_provider_and_no_key():
     settings = Settings(_env_file=None, database_url="postgresql://unused", llm_provider="fake")
-    spec = worker_mod.make_parse(settings)("anything")
-    assert spec == parse_stub("anything")
+    parsed = worker_mod.make_parse(settings)("anything")
+    assert parsed.spec == parse_stub("anything")
+    assert (parsed.model, parsed.fallback) == ("fake", False)  # a demo is never mistaken for a real parse
 
 
 # --- logging ----------------------------------------------------------------------------

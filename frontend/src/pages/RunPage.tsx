@@ -2,11 +2,14 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { useParams } from "react-router";
 import { type RunOut, api } from "../api/client";
+import { AttemptSelect } from "../components/AttemptSelect";
 import { FailurePanel } from "../components/FailurePanel";
 import { FilesView } from "../components/FilesView";
+import { FindingsView } from "../components/FindingsView";
 import { SpecView } from "../components/SpecView";
 import { StatusBadge } from "../components/StatusBadge";
 import { Timeline } from "../components/Timeline";
+import { groupFindings, tabLabel } from "../lib/findingGroups";
 import { formatElapsed, isCancelable, isSettled } from "../lib/status";
 import { useRunEvents } from "../lib/useRunEvents";
 
@@ -48,19 +51,32 @@ function CancelButton({ run }: { run: RunOut }) {
 }
 
 function RunView({ runId }: { runId: string }) {
-  const [tab, setTab] = useState<"spec" | "files">("spec");
+  const [tab, setTab] = useState<"spec" | "files" | "findings">("spec");
+  const [picked, setPicked] = useState<number | null>(null); // null: follow the latest attempt
   const run = useQuery({ queryKey: ["run", runId], queryFn: () => api.getRun(runId) });
   const { events, connection, retry } = useRunEvents(runId);
-  const hasAttempt = (run.data?.attempts.length ?? 0) > 0;
+  const latest = run.data?.attempts.at(-1)?.attempt_no;
+  // Asking for an explicit number keys the cache by attempt, so a new attempt refetches.
+  const attempt = picked ?? latest;
   const files = useQuery({
-    queryKey: ["files", runId],
-    queryFn: () => api.getFiles(runId),
-    enabled: hasAttempt,
+    queryKey: ["files", runId, attempt],
+    queryFn: () => api.getFiles(runId, attempt),
+    enabled: attempt !== undefined,
+  });
+  const findings = useQuery({
+    queryKey: ["findings", runId, attempt],
+    queryFn: () => api.getFindings(runId, attempt),
+    enabled: attempt !== undefined,
   });
 
   if (run.isPending) return <p className="text-sm text-slate-500">Loading run…</p>;
   if (run.error) return <p className="text-sm text-red-700">{run.error.message}</p>;
   const r = run.data;
+  // Only the settled run's last attempt is final: earlier auto_fix findings were sent to repair.
+  const final = isSettled(r.status) && findings.data?.attempt === latest;
+  const groups = findings.data ? groupFindings(findings.data, final) : undefined;
+  const label = { spec: "Spec", files: `Files${files.data?.files.length ? ` (${files.data.files.length})` : ""}`,
+                  findings: tabLabel(groups) };
 
   return (
     <div className="space-y-4">
@@ -85,22 +101,31 @@ function RunView({ runId }: { runId: string }) {
       <div className="grid gap-4 md:grid-cols-[18rem_1fr]">
         <aside className="rounded border border-slate-200 bg-white p-4">
           <h2 className="mb-3 text-sm font-semibold uppercase tracking-wide text-slate-500">Timeline</h2>
-          <Timeline events={events} />
+          <Timeline events={events} spec={r.spec} />
         </aside>
         <main className="min-w-0 space-y-4">
           <FailurePanel run={r} />
           <div className="rounded border border-slate-200 bg-white">
             <nav className="flex border-b border-slate-200 text-sm">
-              {(["spec", "files"] as const).map((t) => (
+              {(["spec", "files", "findings"] as const).map((t) => (
                 <button key={t} type="button" onClick={() => setTab(t)}
                   className={`px-4 py-2 ${tab === t ? "border-b-2 border-slate-900 font-medium" : "text-slate-500"}`}>
-                  {t === "spec" ? "Spec" : `Files${files.data?.files.length ? ` (${files.data.files.length})` : ""}`}
+                  {label[t]}
                 </button>
               ))}
+              {tab !== "spec" && (
+                <span className="ml-auto self-center pr-3"><AttemptSelect run={r} value={picked} onChange={setPicked} /></span>
+              )}
             </nav>
             <div className="p-4">
-              {tab === "spec" ? <SpecView run={r} /> : (
+              {tab === "spec" && <SpecView run={r} />}
+              {tab === "files" && (
                 files.error ? <p className="text-sm text-red-700">{files.error.message}</p> : <FilesView files={files.data} />
+              )}
+              {tab === "findings" && (
+                findings.error ? <p className="text-sm text-red-700">{findings.error.message}</p>
+                  : !findings.data || !groups ? <p className="text-sm text-slate-500">No findings yet: they appear after VALIDATING.</p>
+                  : <FindingsView groups={groups} validated={findings.data.validated} spec={r.spec} final={final} />
               )}
             </div>
           </div>

@@ -21,7 +21,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from app.findings.models import Finding, FindingClass
+from app.findings.models import Decision, Finding, FindingClass
 from app.findings.rules import classify
 from app.spec.models import InfraSpec
 from app.spec.patches import Patch, Rejected, apply_patches
@@ -60,6 +60,10 @@ AUTO_FIX: dict[str, Fix] = {
 }
 
 
+LOCKED = Decision(kind="locked_by_user",
+                  detail="You stated this value in your request, so automatic repair may not change it.")
+
+
 @dataclass
 class RepairPlan:
     spec: InfraSpec  # the spec after apply_patches (unchanged if nothing applied)
@@ -93,6 +97,19 @@ def _index(spec: InfraSpec, component: Component, resource: str) -> int | None:
     return None
 
 
+def patch_path(spec: InfraSpec, finding: Finding) -> str | None:
+    """The spec field a rule repair of this finding sets, or None if no rule
+    maps it or its resource names no component in `spec`. Also used to link a
+    fixed finding to the patch that fixed it (`app.findings.report`)."""
+    fix = AUTO_FIX.get(finding.check_id)
+    if fix is None:
+        return None
+    idx = _index(spec, fix.component, finding.resource)
+    if idx is None:
+        return None
+    return f"/{fix.component}/{idx}/{fix.field}"
+
+
 def _candidate_patches(spec: InfraSpec, findings: list[Finding]) -> tuple[list[Patch], dict[str, list[str]]]:
     """One patch per field to fix (deduplicated by path), plus the finding keys
     each path covers. The eight public-access checks collapse to one patch."""
@@ -100,14 +117,11 @@ def _candidate_patches(spec: InfraSpec, findings: list[Finding]) -> tuple[list[P
     for f in findings:
         if f.finding_class is not C.AUTO_FIX:
             continue
-        fix = AUTO_FIX.get(f.check_id)
-        if fix is None:  # classified auto_fix but no field mapping: cannot build a patch
+        path = patch_path(spec, f)
+        if path is None:  # no field mapping, or the resource names no component
             continue
-        idx = _index(spec, fix.component, f.resource)
-        if idx is None:  # the resource names no component in this spec
-            continue
-        path = f"/{fix.component}/{idx}/{fix.field}"
-        entry = by_path.setdefault(path, {"value": fix.value, "check": f.check_id, "keys": []})
+        entry = by_path.setdefault(path, {"value": AUTO_FIX[f.check_id].value, "check": f.check_id,
+                                          "keys": []})
         entry["keys"].append(f.key)
     patches = [
         Patch(path=path, value=e["value"], by="rule", finding=e["check"],
@@ -125,7 +139,8 @@ def plan_repair(spec: InfraSpec, findings: list[Finding]) -> RepairPlan:
     locked_paths = {r.patch.path for r in result.rejected if r.why == "locked_by_user"}
     locked_keys = {key for path in locked_paths for key in path_keys.get(path, [])}
     new_findings = [
-        f.model_copy(update={"finding_class": C.NEEDS_USER}) if f.key in locked_keys else f
+        f.model_copy(update={"finding_class": C.NEEDS_USER, "decision": LOCKED})
+        if f.key in locked_keys else f
         for f in findings
     ]
     return RepairPlan(spec=result.spec, applied=result.applied, rejected=result.rejected,
@@ -133,6 +148,24 @@ def plan_repair(spec: InfraSpec, findings: list[Finding]) -> RepairPlan:
 
 
 StopReason = Literal["cap", "no_progress", "no_patch", "cycle"]
+
+# Plain words for each stop reason. The frontend's timeline has its own copy
+# (src/lib/timeline.ts) for the repair_stopped event.
+STOP_WORDS: dict[str, str] = {
+    "cap": "attempt limit reached",
+    "no_progress": "no progress",
+    "no_patch": "nothing left to fix automatically",
+    "cycle": "spec already tried",
+}
+
+
+def mark_stopped(findings: list[Finding], reason: StopReason) -> list[Finding]:
+    """Record on each still-open auto_fix finding that the loop stopped before
+    fixing it: it is now the user's decision. The class stays auto_fix, so
+    progress counting is unchanged."""
+    decision = Decision(kind="repair_stopped", detail=f"Automatic repair stopped: {STOP_WORDS[reason]}.")
+    return [f.model_copy(update={"decision": decision}) if f.finding_class is C.AUTO_FIX else f
+            for f in findings]
 
 
 def stop_reason(

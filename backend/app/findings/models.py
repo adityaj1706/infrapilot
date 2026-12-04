@@ -15,6 +15,22 @@ class FindingClass(StrEnum):
     ACCEPTED_BASELINE = "accepted_baseline"  # documented skip
 
 
+DecisionKind = Literal["locked_by_user", "prod_public_lb", "no_automatic_fix", "repair_stopped"]
+
+
+class Decision(BaseModel):
+    """Why a finding is the user's to decide, recorded when it happened.
+
+    Stored with the finding so a later change to the rule table never
+    rewrites what an old run showed.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: DecisionKind
+    detail: str
+
+
 class Finding(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -25,6 +41,9 @@ class Finding(BaseModel):
     file: str = ""
     message: str = ""
     finding_class: FindingClass
+    # Recorded at classification time. None on findings stored before they existed.
+    reason: str | None = None  # why this class (the rule's reason)
+    decision: Decision | None = None  # why the user must decide, if they must
 
     @property
     def key(self) -> str:

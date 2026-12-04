@@ -148,9 +148,14 @@ JSON (success, error, timeout).
 
 ### Task 16: Approve endpoint and review flow
 - `POST /runs/{id}/approve` with `{accepted_findings: [{check_id, resource,
-  reason}]}`: 409 unless READY; 409 while a high-severity `needs_user`
-  finding is not accepted with a written reason; READY -> PUBLISHING via
-  `assert_transition`, with an event, in one transaction.
+  reason}]}`: 409 unless READY; READY -> PUBLISHING via `assert_transition`,
+  with an event, in one transaction.
+- Approval gate (decided in Task 14): before approval, every open finding
+  that is not `accepted_baseline` (`needs_user`, still-open `auto_fix`, and
+  unclassified `llm_fix`) must be explicitly accepted with a written reason,
+  whatever its severity; otherwise 409. Accepted findings and reasons go into
+  the PR description. The Findings tab already shows these as "Needs your
+  decision" and "Unclassified" (the latter keeps its own group but counts).
 - Carry-over from Task 8: approve must return 409 when another run in the
   project is active. READY is not in ACTIVE, so a new run can start while one
   waits for approval, and READY -> PUBLISHING then violates
@@ -158,8 +163,10 @@ JSON (success, error, timeout).
   the active run's id, as submit does.
 - Footer bar: "Create pull request", enabled only in READY with no
   unaccepted blockers; reasons entered per blocker.
-Accept: API tests for not-READY, unaccepted blocker, accepted blocker,
-another active run (409, nothing written), and success.
+Accept: API tests for not-READY, unaccepted blocker (a low-severity
+`needs_user`, an open `auto_fix` and an `llm_fix` each block), accepted
+blocker, a blank reason (409), another active run (409, nothing written),
+and success with the reasons in the PR description.
 
 ### Task 17: GitHub publisher and generated README
 - `app/integrations/github.py`: Git Data API (blobs, tree, commit, ref) so

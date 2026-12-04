@@ -24,7 +24,7 @@ from app.runs.steps import DEMO_SPEC, StepContext, generating, parse_stub, valid
 from app.runs.worker import Claimed, Worker
 from app.sandbox.runner import SandboxError, SandboxResult, StepResult
 from app.spec.models import InfraSpec
-from app.spec.parser import parse_prompt
+from app.spec.parser import parse_prompt_detailed
 from app.terraform.renderer import render
 
 pytestmark = pytest.mark.db
@@ -228,7 +228,7 @@ def test_template_errors_are_kept_as_internal_findings(committed_engine):
 
 def llm_parse(*script):
     client = FakeLLMClient(script)
-    return client, lambda prompt: parse_prompt(prompt, client, sleep=lambda s: None)
+    return client, lambda prompt: parse_prompt_detailed(prompt, client, sleep=lambda s: None)
 
 
 def parsed_payload(eng, run_id):
@@ -256,8 +256,8 @@ def test_prompt_is_parsed_by_the_llm_and_reaches_ready(committed_engine):
     assert client.calls[0]["user"] == "<user_request>a bucket</user_request>"
     assert len(client.calls) == 2  # one re-ask
     assert status_events(eng, run_id) == HAPPY_EVENTS
-    assert parsed_payload(eng, run_id) == {"services": 0, "databases": 0, "buckets": 1,
-                                           "assumptions": 1, "unsupported": 1}
+    assert parsed_payload(eng, run_id) == {"services": 0, "databases": 0, "buckets": 1, "assumptions": 1,
+                                           "unsupported": 1, "model": "fake", "fallback": False}
 
 
 def test_unsupported_prompt_is_rejected_with_reasons(committed_engine):
@@ -716,6 +716,7 @@ def test_locked_field_becomes_a_user_decision(committed_engine):
     assert run.status == "READY" and run.attempt_count == 1  # no second attempt: nothing to apply
     assert run.spec["buckets"][0]["public_read"] is True  # the user's choice is kept
     assert [f["finding_class"] for f in attempt_findings(eng, run_id)] == ["needs_user"]
+    assert attempt_findings(eng, run_id)[0]["decision"]["kind"] == "locked_by_user"  # recorded, not derived
     assert attempt_row(eng, run_id, 1).patches == [{
         "attempt": 1, "path": "/buckets/0/public_read", "from": True, "to": False, "by": "rule",
         "finding": "CKV_AWS_53", "applied": False, "why": "locked_by_user"}]
@@ -745,6 +746,10 @@ def test_loop_stops_at_three_attempts_and_reaches_ready_with_open_findings(commi
     third = attempt_row(eng, run_id, 3).findings
     assert [f["check_id"] for f in third] == ["CKV_AWS_19"]
     assert third[0]["finding_class"] == "auto_fix"  # left open: the cap, not cleanliness, stopped it
+    assert third[0]["decision"] == {"kind": "repair_stopped",
+                                    "detail": "Automatic repair stopped: attempt limit reached."}
+    # an attempt the loop went on from carries no stop decision
+    assert all(f["decision"] is None for f in attempt_row(eng, run_id, 1).findings)
     # attempt 3 still enters REPAIRING (where locks are applied), but only to stop at the cap
     assert status_events(eng, run_id).count(("VALIDATING", "REPAIRING")) == 3
     assert status_events(eng, run_id).count(("REPAIRING", "GENERATING")) == 2

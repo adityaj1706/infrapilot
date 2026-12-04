@@ -8,6 +8,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.findings.models import Finding
+from app.findings.report import AppliedPatch, FixedFinding, GoneFinding
 from app.runs.states import RunStatus
 
 MAX_PROMPT_CHARS = 4000
@@ -100,6 +101,7 @@ class RunOut(BaseModel):
     explicit_paths: list[str]
     attempt_count: int
     attempts: list[AttemptSummary]
+    repairs: list[AppliedPatch]  # every patch that changed the spec, in order
     cost: dict[str, Any] | None
     cost_source: str | None
     error: dict[str, Any] | None
@@ -122,7 +124,13 @@ class RunFiles(BaseModel):
 
 class RunFindings(BaseModel):
     attempt: int | None  # null when the run has no attempt yet
-    findings: list[Finding]
+    # True only if this attempt's scan completed: fmt, init and validate passed and
+    # Checkov finished with a readable report. When false, `fixed` and
+    # `no_longer_reported` are empty: a missing finding means "not checked".
+    validated: bool
+    findings: list[Finding]  # `reason` and `decision` as recorded; null before Task 14
+    fixed: list[FixedFinding]  # gone in this attempt, linked to the applied patch that fixed it
+    no_longer_reported: list[GoneFinding]  # gone, but no applied patch targeted it
 
 
 class CancelResult(BaseModel):
@@ -135,6 +143,6 @@ class RunEventOut(BaseModel):
     stream; it documents the shape in the OpenAPI schema for the frontend types."""
 
     id: int
-    type: str  # "created", "status", "parsed", "cancel_requested", "recovered"
+    type: str  # "created", "status", "parsed", "repair", "repair_stopped", "cancel_requested", "recovered"
     payload: dict[str, Any]
     created_at: datetime

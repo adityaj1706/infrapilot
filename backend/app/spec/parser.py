@@ -30,6 +30,7 @@ import random
 import re
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from pydantic import ValidationError
@@ -226,14 +227,32 @@ def _log_failure(which: str, attempt: int, exc: LLMTransientError | LLMPermanent
     log.warning("llm %s call %d failed: %s status=%s", which, attempt, type(exc).__name__, exc.status)
 
 
+@dataclass(frozen=True)
+class Answer:
+    text: str
+    model: str
+    fallback: bool
+
+
+@dataclass(frozen=True)
+class Parsed:
+    """A parse result with the model whose output validated (recorded in the
+    run's "parsed" event)."""
+
+    spec: InfraSpec
+    model: str
+    fallback: bool
+
+
 def _ask(client: LLMClient, fallback: LLMClient | None, user: str, budget: _Budget,
-         sleep: Callable[[float], None]) -> str:
+         sleep: Callable[[float], None]) -> Answer:
     last: LLMTransientError | None = None
     for attempt in range(1, MAX_ATTEMPTS_PER_ASK + 1):
         if (left := budget.remaining()) <= 0:
             raise budget.exceeded(last)
         try:
-            return client.generate_json(SYSTEM_PROMPT, user, SCHEMA, timeout_s=left)
+            return Answer(client.generate_json(SYSTEM_PROMPT, user, SCHEMA, timeout_s=left),
+                          client.model, fallback=False)
         except LLMPermanentError as exc:
             _log_failure("primary", attempt, exc)
             raise LLMUnavailable(f"LLM refused the request (status {exc.status})") from None
@@ -250,7 +269,8 @@ def _ask(client: LLMClient, fallback: LLMClient | None, user: str, budget: _Budg
         if (left := budget.remaining()) <= 0:
             raise budget.exceeded(last)
         try:
-            return fallback.generate_json(SYSTEM_PROMPT, user, SCHEMA, timeout_s=left)
+            return Answer(fallback.generate_json(SYSTEM_PROMPT, user, SCHEMA, timeout_s=left),
+                          fallback.model, fallback=True)
         except (LLMTransientError, LLMPermanentError) as exc:
             _log_failure("fallback", 1, exc)
             raise LLMUnavailable(f"LLM unavailable: primary failed (last: {last.status if last else '?'}), "
@@ -259,6 +279,33 @@ def _ask(client: LLMClient, fallback: LLMClient | None, user: str, budget: _Budg
         raise budget.exceeded(last)
     assert last is not None
     raise LLMUnavailable(f"LLM unavailable after {MAX_ATTEMPTS_PER_ASK} attempts (last: {last.status})")
+
+
+def parse_prompt_detailed(
+    prompt: str,
+    client: LLMClient,
+    *,
+    fallback: LLMClient | None = None,
+    deadline_s: float = DEFAULT_DEADLINE_S,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> Parsed:
+    """Like parse_prompt, plus which model's output validated (after a re-ask,
+    the model that answered the re-ask)."""
+    budget = _Budget(deadline_s, clock)
+    answer = _ask(client, fallback, wrap_prompt(prompt), budget, sleep)
+    try:
+        return Parsed(_validate(answer.text), answer.model, answer.fallback)
+    except (ValidationError, ValueError) as exc:
+        problems = _problems(exc)
+    log.info("llm output invalid (%d problems); asking again", len(problems))
+
+    answer = _ask(client, fallback, _reask_message(prompt, answer.text, problems), budget, sleep)
+    try:
+        return Parsed(_validate(answer.text), answer.model, answer.fallback)
+    except (ValidationError, ValueError) as exc:
+        problems = _problems(exc)
+    raise LLMInvalidOutput("LLM output failed validation twice: " + "; ".join(problems[:3]))
 
 
 def parse_prompt(
@@ -270,17 +317,5 @@ def parse_prompt(
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> InfraSpec:
-    budget = _Budget(deadline_s, clock)
-    output = _ask(client, fallback, wrap_prompt(prompt), budget, sleep)
-    try:
-        return _validate(output)
-    except (ValidationError, ValueError) as exc:
-        problems = _problems(exc)
-    log.info("llm output invalid (%d problems); asking again", len(problems))
-
-    output = _ask(client, fallback, _reask_message(prompt, output, problems), budget, sleep)
-    try:
-        return _validate(output)
-    except (ValidationError, ValueError) as exc:
-        problems = _problems(exc)
-    raise LLMInvalidOutput("LLM output failed validation twice: " + "; ".join(problems[:3]))
+    return parse_prompt_detailed(prompt, client, fallback=fallback, deadline_s=deadline_s,
+                                 sleep=sleep, clock=clock).spec
