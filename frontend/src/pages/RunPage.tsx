@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { useParams } from "react-router";
 import { type RunOut, api } from "../api/client";
 import { AttemptSelect } from "../components/AttemptSelect";
+import { CostView } from "../components/CostView";
 import { FailurePanel } from "../components/FailurePanel";
 import { FilesView } from "../components/FilesView";
 import { FindingsView } from "../components/FindingsView";
@@ -51,7 +52,7 @@ function CancelButton({ run }: { run: RunOut }) {
 }
 
 function RunView({ runId }: { runId: string }) {
-  const [tab, setTab] = useState<"spec" | "files" | "findings">("spec");
+  const [tab, setTab] = useState<"spec" | "files" | "findings" | "cost">("spec");
   const [picked, setPicked] = useState<number | null>(null); // null: follow the latest attempt
   const run = useQuery({ queryKey: ["run", runId], queryFn: () => api.getRun(runId) });
   const { events, connection, retry } = useRunEvents(runId);
@@ -76,7 +77,7 @@ function RunView({ runId }: { runId: string }) {
   const final = isSettled(r.status) && findings.data?.attempt === latest;
   const groups = findings.data ? groupFindings(findings.data, final) : undefined;
   const label = { spec: "Spec", files: `Files${files.data?.files.length ? ` (${files.data.files.length})` : ""}`,
-                  findings: tabLabel(groups) };
+                  findings: tabLabel(groups), cost: "Cost" };
 
   return (
     <div className="space-y-4">
@@ -107,13 +108,13 @@ function RunView({ runId }: { runId: string }) {
           <FailurePanel run={r} />
           <div className="rounded border border-slate-200 bg-white">
             <nav className="flex border-b border-slate-200 text-sm">
-              {(["spec", "files", "findings"] as const).map((t) => (
+              {(["spec", "files", "findings", "cost"] as const).map((t) => (
                 <button key={t} type="button" onClick={() => setTab(t)}
                   className={`px-4 py-2 ${tab === t ? "border-b-2 border-slate-900 font-medium" : "text-slate-500"}`}>
                   {label[t]}
                 </button>
               ))}
-              {tab !== "spec" && (
+              {(tab === "files" || tab === "findings") && (
                 <span className="ml-auto self-center pr-3"><AttemptSelect run={r} value={picked} onChange={setPicked} /></span>
               )}
             </nav>
@@ -127,6 +128,7 @@ function RunView({ runId }: { runId: string }) {
                   : !findings.data || !groups ? <p className="text-sm text-slate-500">No findings yet: they appear after VALIDATING.</p>
                   : <FindingsView groups={groups} validated={findings.data.validated} spec={r.spec} final={final} />
               )}
+              {tab === "cost" && <CostView run={r} />}
             </div>
           </div>
         </main>

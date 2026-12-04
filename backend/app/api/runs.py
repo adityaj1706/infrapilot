@@ -8,10 +8,12 @@ commits, then fails, and we read the winner's row.
 """
 from __future__ import annotations
 
+import logging
 import uuid
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Header, Query, status
+from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import Connection, Engine, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
@@ -27,6 +29,7 @@ from app.api.errors import ApiError, not_found
 from app.api.schemas import (
     AttemptSummary,
     CancelResult,
+    Cost,
     FileOut,
     RunAccepted,
     RunCreate,
@@ -55,6 +58,7 @@ IDEMPOTENCY_INDEX = "uq_runs_project_id_idempotency_key"
 SUBMIT_TRIES = 3
 
 router = APIRouter(tags=["runs"])
+log = logging.getLogger(__name__)
 
 IdempotencyKey = Annotated[
     str | None, Header(alias="Idempotency-Key", min_length=1, max_length=255)
@@ -142,6 +146,21 @@ def _records(conn: Connection, run_id: uuid.UUID, upto: int | None = None) -> li
     ]
 
 
+_cost_adapter: TypeAdapter[Cost] = TypeAdapter(Cost)
+
+
+def _stored_cost(run_id: uuid.UUID, raw: dict[str, Any] | None) -> Cost | None:
+    # The worker writes cost with the same models. An unreadable value (hand-edited
+    # row, older shape) shows as "no cost" instead of breaking the whole run page.
+    if raw is None:
+        return None
+    try:
+        return _cost_adapter.validate_python(raw)
+    except ValidationError:
+        log.warning("stored cost unreadable", extra={"run_id": run_id})
+        return None
+
+
 @router.get("/runs/{run_id}", response_model=RunOut)
 def get_run(run_id: uuid.UUID, engine: EngineDep, user_id: UserIdDep) -> RunOut:
     with engine.connect() as conn:
@@ -159,7 +178,7 @@ def get_run(run_id: uuid.UUID, engine: EngineDep, user_id: UserIdDep) -> RunOut:
         id=r.id, project_id=r.project_id, status=r.status, prompt=r.prompt, spec=r.spec,
         explicit_paths=r.explicit_paths, attempt_count=r.attempt_count,
         attempts=[AttemptSummary(**a._mapping) for a in rows], repairs=repairs,
-        cost=r.cost, cost_source=r.cost_source, error=r.error,
+        cost=_stored_cost(r.id, r.cost), cost_source=r.cost_source, error=r.error,
         cancel_requested=r.cancel_requested, created_at=r.created_at, updated_at=r.updated_at,
     )
 

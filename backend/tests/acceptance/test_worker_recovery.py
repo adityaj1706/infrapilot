@@ -40,8 +40,9 @@ def wait_for(predicate, timeout_s: float, what: str, logs: list[Path]):
 
 def start_worker(db_url, log: Path, *args: str) -> subprocess.Popen:
     # The fake LLM returns DEMO_SPEC: no API key, no network, and a known spec to check.
+    # An empty Infracost key (the environment wins over .env) keeps ESTIMATING offline.
     env = {**os.environ, "DATABASE_URL": db_url.render_as_string(hide_password=False),
-           "LLM_PROVIDER": "fake"}
+           "LLM_PROVIDER": "fake", "INFRACOST_API_KEY": ""}
     return subprocess.Popen(  # noqa: S603 - fixed argv, test only
         [sys.executable, "-m", "app.runs.worker", *args],
         cwd=BACKEND, env=env, stdout=log.open("w"), stderr=subprocess.STDOUT,
@@ -102,6 +103,8 @@ def test_killed_worker_run_finishes_exactly_once(committed_engine, db_url, tmp_p
             return (p["from"], p["to"])
         if t == "parsed":
             return (t, p["buckets"])
+        if t == "cost":
+            return (t, p["source"])
         return (t, p["status"])
 
     seq = [describe(t, p) for t, p in evs]
@@ -109,7 +112,7 @@ def test_killed_worker_run_finishes_exactly_once(committed_engine, db_url, tmp_p
         ("created", "QUEUED"), ("QUEUED", "PARSING"), ("parsed", len(parse_stub("").buckets)),
         ("PARSING", "GENERATING"), ("GENERATING", "VALIDATING"),
         ("recovered", "VALIDATING"),
-        ("VALIDATING", "ESTIMATING"), ("ESTIMATING", "READY"),
+        ("VALIDATING", "ESTIMATING"), ("cost", "unavailable"), ("ESTIMATING", "READY"),
     ]
     assert len(attempts) == 1 and attempts[0].attempt_no == 1 and attempts[0].tool_results
     assert sorted(paths) == sorted(render(parse_stub("")))  # no duplicates, nothing missing

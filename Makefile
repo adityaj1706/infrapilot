@@ -1,4 +1,4 @@
-.PHONY: install api web api-types test test-llm eval test-integration test-acceptance test-db lint db migrate seed sandbox lock-sandbox
+.PHONY: install api web api-types test test-llm eval test-integration test-acceptance test-db lint db migrate seed sandbox infracost lock-sandbox
 
 VENV := backend/.venv
 PY := $(VENV)/bin/python
@@ -35,11 +35,12 @@ test-llm:
 eval:
 	cd backend && .venv/bin/python -m evals.run
 
-test-integration: sandbox
+test-integration: sandbox infracost
 	cd backend && .venv/bin/python -m pytest -q -m docker tests/integration
 
-# Worker crash/recovery acceptance test: needs Docker and PostgreSQL (make db).
-test-acceptance: sandbox
+# Worker crash/recovery and cost acceptance tests: need Docker and PostgreSQL (make db);
+# the priced cost test also needs network and INFRACOST_API_KEY (skipped without it).
+test-acceptance: sandbox infracost
 	cd backend && .venv/bin/python -m pytest -q -s -m "docker and db" tests/acceptance
 
 # Needs PostgreSQL (make db). Each session creates and drops its own <db>_<random>_test database.
@@ -60,6 +61,12 @@ seed:
 
 sandbox:
 	docker build -t infrapilot-sandbox:dev sandbox
+
+# Cost image (Infracost v0.10 CLI). Always built for this machine's architecture
+# (the release has amd64 and arm64 binaries), even when DOCKER_DEFAULT_PLATFORM
+# is set for the amd64-only sandbox.
+infracost:
+	env -u DOCKER_DEFAULT_PLATFORM docker build -t infrapilot-infracost:dev infracost
 
 # Re-lock checkov's dependencies (with hashes) inside the pinned base image,
 # so the lock matches the image's Python and platform.

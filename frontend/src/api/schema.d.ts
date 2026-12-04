@@ -175,6 +175,63 @@ export interface components {
             /** Cancel Requested */
             cancel_requested: boolean;
         };
+        /** CostEstimate */
+        CostEstimate: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            source: "infracost";
+            /** Currency */
+            currency: string;
+            /** Monthly Total */
+            monthly_total: string;
+            /** Resources */
+            resources: components["schemas"]["CostResource"][];
+            /** Free Resources */
+            free_resources: number;
+            /** Unsupported */
+            unsupported: {
+                [key: string]: number;
+            };
+            /** Files Hash */
+            files_hash: string;
+            /** Infracost Version */
+            infracost_version: string;
+            /**
+             * Estimated At
+             * Format: date-time
+             */
+            estimated_at: string;
+        };
+        /** CostResource */
+        CostResource: {
+            /** Name */
+            name: string;
+            /** Type */
+            type: string;
+            /** Monthly Cost */
+            monthly_cost: string | null;
+            /** Usage Based */
+            usage_based: boolean;
+            /** Price Not Found */
+            price_not_found: boolean;
+        };
+        /** CostUnavailable */
+        CostUnavailable: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            source: "unavailable";
+            /**
+             * Reason
+             * @enum {string}
+             */
+            reason: "no_api_key" | "timeout" | "error";
+            /** Message */
+            message: string;
+        };
         /**
          * Decision
          * @description Why a finding is the user's to decide, recorded when it happened.
@@ -390,9 +447,7 @@ export interface components {
             /** Repairs */
             repairs: components["schemas"]["AppliedPatch"][];
             /** Cost */
-            cost: {
-                [key: string]: unknown;
-            } | null;
+            cost: (components["schemas"]["CostEstimate"] | components["schemas"]["CostUnavailable"]) | null;
             /** Cost Source */
             cost_source: string | null;
             /** Error */

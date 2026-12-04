@@ -19,8 +19,8 @@ from app.sandbox.runner import (
     SANDBOX_IMAGE,
     WORKDIR,
     SandboxError,
-    _build_archive,
     _read_result,
+    build_archive,
     run_sandbox,
 )
 from app.spec.models import InfraSpec
@@ -56,7 +56,7 @@ def run_command(client, argv: list[str], files: dict[str, str] | None = None) ->
     c = client.containers.create(**{**CONTAINER_KWARGS, "entrypoint": argv})
     try:
         if files:
-            assert c.put_archive(WORKDIR, _build_archive(files))
+            assert c.put_archive(WORKDIR, build_archive(files))
         c.start()
         code = c.wait(timeout=RUN_TIMEOUT_S)["StatusCode"]
         out = c.logs(stdout=True, stderr=False).decode()

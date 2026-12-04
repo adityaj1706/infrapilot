@@ -28,6 +28,7 @@ from app.sandbox.runner import SandboxResult
 from app.spec.models import InfraSpec
 from tests.db.test_worker import (
     HAPPY_EVENTS,
+    FakeEstimate,
     FakeSandbox,
     ScriptedSandbox,
     _step,
@@ -332,6 +333,34 @@ def _pointer(doc, path):
     for part in path.strip("/").split("/"):
         doc = doc[int(part)] if isinstance(doc, list) else doc[part]
     return doc
+
+
+def test_run_returns_the_estimate_or_why_there_is_none(client, committed_engine):
+    run_id = submit(client, new_project(client)).json()["run_id"]
+    assert client.get(f"/api/runs/{run_id}").json()["cost"] is None  # not estimated yet
+    assert Worker(committed_engine, parse=parse_stub, sandbox=FakeSandbox(),
+                  estimate=FakeEstimate()).run_once()
+    run = client.get(f"/api/runs/{run_id}").json()
+    assert run["cost_source"] == "infracost"
+    cost = run["cost"]
+    assert cost["source"] == "infracost" and cost["monthly_total"] == "58.95" and cost["currency"] == "USD"
+    assert cost["resources"][0] == {"name": "aws_db_instance.orders", "type": "aws_db_instance",
+                                    "monthly_cost": "58.95", "usage_based": True, "price_not_found": False}
+
+    unavailable = {"source": "unavailable", "reason": "timeout", "message": "slow"}
+    set_run(committed_engine, run_id, cost=unavailable, cost_source="unavailable")
+    assert client.get(f"/api/runs/{run_id}").json()["cost"] == unavailable
+
+
+@pytest.mark.parametrize("stored", [
+    {"source": "infracost", "monthly_total": "lots"},
+    {"source": "guess", "reason": "x", "message": "y"},
+], ids=["bad-estimate", "unknown-source"])
+def test_unreadable_stored_cost_is_null_not_a_500(client, committed_engine, stored):
+    run_id = submit(client, new_project(client)).json()["run_id"]
+    set_run(committed_engine, run_id, cost=stored, cost_source="infracost")
+    r = client.get(f"/api/runs/{run_id}")
+    assert r.status_code == 200 and r.json()["cost"] is None
 
 
 def test_a_later_rule_table_change_does_not_alter_an_old_runs_reasons(client, committed_engine, monkeypatch):

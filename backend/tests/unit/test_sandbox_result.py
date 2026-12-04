@@ -13,9 +13,9 @@ from app.sandbox.runner import (
     SandboxError,
     SandboxResult,
     _archive_bound,
-    _build_archive,
     _read_result,
     _run,
+    build_archive,
     parse_result,
 )
 
@@ -64,16 +64,16 @@ def test_parse_missing_result_raises():
 @pytest.mark.parametrize("name", ["../etc/x.tf", "a/b.tf", "main.tf.json", ".tf", "x.sh", "main tf.tf"])
 def test_archive_rejects_unsafe_names(name):
     with pytest.raises(ValueError, match="invalid file name"):
-        _build_archive({name: ""})
+        build_archive({name: ""})
 
 
 def test_archive_rejects_empty_files():
     with pytest.raises(ValueError):
-        _build_archive({})
+        build_archive({})
 
 
 def test_archive_members_owned_by_sandbox_user():
-    raw = _build_archive({"main.tf": "x", "versions.tf": "y"})
+    raw = build_archive({"main.tf": "x", "versions.tf": "y"})
     with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
         members = tar.getmembers()
     assert [m.name for m in members] == ["main.tf", "versions.tf"]
@@ -255,10 +255,13 @@ NO_LINK = {"size": 0, "linkTarget": ""}
         (tar_of("result.json", GOOD), {"size": 5, "linkTarget": ""}, "unexpected archive member"),
         (tar_of("result.json", b"x" * 10_000), {"size": 5, "linkTarget": ""}, "exceeds"),
         (b"not a tar" * 100, {"size": 10, "linkTarget": ""}, "unreadable"),
+        # Header says len(GOOD) bytes, the stream stops early: never a short read.
+        (tar_of("result.json", GOOD)[: 512 + len(GOOD) // 2], {"size": len(GOOD), "linkTarget": ""},
+         "unreadable"),
         (tar_of("result.json", GOOD), {"size": runner.MAX_RESULT_BYTES + 1, "linkTarget": ""}, "too large"),
     ],
     ids=["symlink-stat", "symlink-member", "directory", "fifo", "wrong-name", "extra-member",
-         "size-mismatch", "stream-over-bound", "garbage", "too-large"],
+         "size-mismatch", "stream-over-bound", "garbage", "truncated-data", "too-large"],
 )
 def test_read_result_rejects_unexpected_archives(archive, stat, match):
     c = FakeContainer(None, archive=archive, stat=stat)

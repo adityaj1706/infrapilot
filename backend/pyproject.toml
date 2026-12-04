@@ -11,6 +11,10 @@ dependencies = [
   "psycopg[binary]>=3.1.4",
   "pydantic-settings>=2.2",
   "fastapi>=0.165",
+  # FastAPI 0.165.x calls opentelemetry._logs.get_logger with positional version and
+  # provider; opentelemetry-api 1.46.0 made them keyword-only, so every error response
+  # raised TypeError. Lift this cap once a FastAPI release passes them by keyword.
+  "opentelemetry-api<1.46",
   # Plain uvicorn (h11): the [standard] extras (uvloop, httptools, watchfiles) are not needed locally.
   "uvicorn>=0.55",
   "google-genai>=3.6,<4",  # official Gemini SDK (google-generativeai is deprecated)
