@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import posixpath
 import re
 import tarfile
 import uuid
@@ -127,7 +128,7 @@ def run_sandbox(files: dict[str, str], timeout_s: int, run_id: str | None = None
     """Run init/validate/checkov over `files` in a locked-down container."""
     if timeout_s <= 0:
         raise ValueError("timeout_s must be positive")
-    archive = _build_archive(files)
+    archive = build_archive(files)
     labels = container_labels(run_id)
     client = docker.from_env()
     try:
@@ -137,12 +138,17 @@ def run_sandbox(files: dict[str, str], timeout_s: int, run_id: str | None = None
                 raise SandboxError("copying files into the container failed")
             return _run(container, timeout_s)
         finally:
-            _remove(container)
+            remove_container(container)
     finally:
         client.close()
 
 
-def _build_archive(files: dict[str, str]) -> bytes:
+# The helpers below are shared with the cost runner (app.integrations.infracost),
+# which runs a different image the same way.
+
+
+def build_archive(files: dict[str, str], uid: int = SANDBOX_UID) -> bytes:
+    """A tar of flat `*.tf` files owned by `uid`, for put_archive."""
     if not files:
         raise ValueError("no files to validate")
     buf = io.BytesIO()
@@ -155,13 +161,13 @@ def _build_archive(files: dict[str, str]) -> bytes:
             info.size = len(data)
             info.mode = 0o644
             # put_archive keeps tar ownership, so the sandbox user owns the files.
-            info.uid = info.gid = SANDBOX_UID
+            info.uid = info.gid = uid
             tar.addfile(info, io.BytesIO(data))
     return buf.getvalue()
 
 
-def _run(container: Container, timeout_s: int) -> SandboxResult:
-    """Start the created container and turn its outcome into a result."""
+def start_and_wait(container: Container, timeout_s: int) -> bool:
+    """Start the container and wait for it to exit. True if it was killed at the timeout."""
     container.start()
     started = monotonic()
     try:
@@ -175,8 +181,15 @@ def _run(container: Container, timeout_s: int) -> SandboxResult:
         container.reload()  # raises if the daemon is gone
         if container.status == "running":
             container.kill()
-            return SandboxResult(schema_version=1, steps=[], timed_out=True)
-        # Otherwise it exited right at the deadline: read its result normally.
+            return True
+        # Otherwise it exited right at the deadline: read its output normally.
+    return False
+
+
+def _run(container: Container, timeout_s: int) -> SandboxResult:
+    """Start the created container and turn its outcome into a result."""
+    if start_and_wait(container, timeout_s):
+        return SandboxResult(schema_version=1, steps=[], timed_out=True)
 
     container.reload()
     state = container.attrs["State"]
@@ -192,37 +205,43 @@ def _run(container: Container, timeout_s: int) -> SandboxResult:
 
 
 def _read_result(container: Container) -> bytes | None:
+    return read_file(container, RESULT_PATH, MAX_RESULT_BYTES)
+
+
+def read_file(container: Container, path: str, max_bytes: int) -> bytes | None:
+    """One regular file's bytes from the container, or None if it does not exist."""
+    name = posixpath.basename(path)
     try:
-        stream, stat = container.get_archive(RESULT_PATH)
+        stream, stat = container.get_archive(path)
     except docker.errors.NotFound:
         return None
     # The container's contents are untrusted: a compromised tool could swap
-    # result.json for a symlink, directory or huge file.
+    # the file for a symlink, directory or huge file.
     size = stat.get("size")
     if stat.get("linkTarget") or not isinstance(size, int) or size < 0:
-        raise SandboxError(f"result.json is not a regular file: {stat}{_logs(container)}")
-    if size > MAX_RESULT_BYTES:
-        raise SandboxError(f"result.json too large ({size} bytes){_logs(container)}")
+        raise SandboxError(f"{name} is not a regular file: {stat}{_logs(container)}")
+    if size > max_bytes:
+        raise SandboxError(f"{name} too large ({size} bytes){_logs(container)}")
     buf = io.BytesIO()
     limit = _archive_bound(size)
     for chunk in stream:
         buf.write(chunk)
         if buf.tell() > limit:
-            raise SandboxError(f"result.json archive exceeds {limit} bytes for a {size}-byte file")
+            raise SandboxError(f"{name} archive exceeds {limit} bytes for a {size}-byte file")
     buf.seek(0)
     try:
         with tarfile.open(fileobj=buf) as tar:
             members = tar.getmembers()
             if len(members) != 1:
-                raise SandboxError(f"result.json archive has {len(members)} members")
+                raise SandboxError(f"{name} archive has {len(members)} members")
             member = members[0]
-            if member.name != "result.json" or not member.isreg() or member.size != size:
+            if member.name != name or not member.isreg() or member.size != size:
                 raise SandboxError(f"unexpected archive member {member.name!r} (type {member.type!r})")
             fh = tar.extractfile(member)
             assert fh is not None  # guaranteed for a regular file
             return fh.read()
     except tarfile.TarError as exc:
-        raise SandboxError(f"result.json archive unreadable: {exc}") from exc
+        raise SandboxError(f"{name} archive unreadable: {exc}") from exc
 
 
 def _archive_bound(size: int) -> int:
@@ -244,9 +263,9 @@ def _logs(container: Container) -> str:
     return f"\n--- container logs (last {LOG_TAIL_LINES} lines) ---\n{text}"
 
 
-def _remove(container: Container) -> None:
+def remove_container(container: Container) -> None:
     # Must not mask an exception already propagating from the try block.
     try:
         container.remove(force=True)
     except docker.errors.APIError:
-        log.exception("failed to remove sandbox container %s", container.id)
+        log.exception("failed to remove container %s", container.id)

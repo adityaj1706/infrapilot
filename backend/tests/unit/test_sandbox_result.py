@@ -13,9 +13,9 @@ from app.sandbox.runner import (
     SandboxError,
     SandboxResult,
     _archive_bound,
-    _build_archive,
     _read_result,
     _run,
+    build_archive,
     parse_result,
 )
 
@@ -64,16 +64,16 @@ def test_parse_missing_result_raises():
 @pytest.mark.parametrize("name", ["../etc/x.tf", "a/b.tf", "main.tf.json", ".tf", "x.sh", "main tf.tf"])
 def test_archive_rejects_unsafe_names(name):
     with pytest.raises(ValueError, match="invalid file name"):
-        _build_archive({name: ""})
+        build_archive({name: ""})
 
 
 def test_archive_rejects_empty_files():
     with pytest.raises(ValueError):
-        _build_archive({})
+        build_archive({})
 
 
 def test_archive_members_owned_by_sandbox_user():
-    raw = _build_archive({"main.tf": "x", "versions.tf": "y"})
+    raw = build_archive({"main.tf": "x", "versions.tf": "y"})
     with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
         members = tar.getmembers()
     assert [m.name for m in members] == ["main.tf", "versions.tf"]
