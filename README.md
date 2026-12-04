@@ -30,7 +30,7 @@ Four terminals from the repo root (copy `.env.example` to `.env` first; Node 22.
 ```
 make install && make db && make migrate && make seed   # once
 make api                                               # 1: API on http://127.0.0.1:8000
-cd backend && .venv/bin/python -m app.runs.worker      # 2: worker (needs Docker + make sandbox)
+cd backend && .venv/bin/python -m app.runs.worker      # 2: worker (needs Docker + make sandbox, make infracost)
 make web                                               # 3: UI on http://localhost:5173
 ```
 
@@ -168,6 +168,66 @@ it, and that it stops reporting it once the field is fixed
 never fire on these templates and are retired, each with its reason, in
 `RETIRED` in `backend/app/findings/rules.py`. The same test fails if one of
 them starts firing again.
+
+## Cost estimate (Infracost)
+
+ESTIMATING prices the final attempt's files with the Infracost CLI and the
+run page's Cost tab shows the monthly total and a per-resource table, labelled
+"Infracost estimate, list prices, excludes usage-based charges".
+
+**Uses the v0.10 CLI with a CLI v0.1 token; the v2 CLI's non-interactive auth
+is a possible future migration.** Put the dashboard's "CLI v0.1 token" in
+`.env` as `INFRACOST_API_KEY` and build the image once with `make infracost`.
+(The v2 CLI accepted only a browser login in our tests and downloads plugins
+at runtime.)
+
+- **Image** (`infracost/Dockerfile`, `infrapilot-infracost:dev`): the
+  v0.10.54 release binary, checked against a pinned SHA-256 and the release's
+  `.sha256`, on distroless static (no shell), user `nonroot`. The release ships
+  linux amd64 and arm64 binaries, so the image builds natively on both (no
+  emulation on Apple Silicon, unlike the sandbox).
+- **Container**: outbound network (it calls `pricing.api.infracost.io`),
+  1 CPU, 256 MiB, 128 pids, no capabilities, 60 s timeout, always removed,
+  labelled `infrapilot.infracost=1` and `infrapilot.run_id`. Its only
+  environment variable from the worker is `INFRACOST_API_KEY`: no AWS, LLM or
+  GitHub keys. Files go in and the JSON report comes out through the Docker
+  archive API. The key is never logged or stored; it is visible to anyone who
+  can run `docker inspect` on the host, who already controls Docker.
+- **Data sent**: price queries (`POST /graphql`: resource types and the
+  attributes that set a price, such as region, instance class and storage size),
+  plus one usage event per run, described below. Update checks, Infracost Cloud
+  upload and `.env` loading are off (`INFRACOST_SKIP_UPDATE_CHECK`,
+  `INFRACOST_ENABLE_CLOUD=false`, `INFRACOST_DISABLE_ENVFILE`). A debug-level
+  run contacted only `pricing.api.infracost.io` (two `/graphql` calls, one `/event`).
+- **The usage event cannot be disabled in v0.10.54.** After every run the CLI
+  sends `POST https://pricing.api.infracost.io/event` with
+  `{"event": "infracost-run", "env": {...}}` and the usual headers (`X-Api-Key`,
+  a `User-Agent` with the CLI version, a random per-process trace id). The only
+  off switch is the CLI's internal test mode (`INFRACOST_ENV=test`), which also
+  changes other behaviour, so we do not use it. From the v0.10.54 source
+  (`cmd/infracost/run.go` `buildRunEnv`, `internal/config/run_context.go`,
+  `internal/apiclient/pricing.go` `AddEvent`), `env` holds:
+  - CLI and platform: `version`, `fullVersion`, `os`, `isTest`, `isDev`,
+    `ciPlatform`, `ciScript`, `cliPlatform` and CI threshold settings (empty here);
+  - the command: `command`, `flags` (flag names only), `outputFormat`,
+    `dashboardEnabled`, `cloudEnabled`, `isDefaultPricingAPIEndpoint`, `parallelism`;
+  - the run: `runId`, `runSeconds`, `currency`, `projectCount`, `projectTypes`,
+    `project_type`, `tfProjectRunTimeMs`, `usingCache`, `cacheErrors`;
+  - counts by resource type: `supportedResourceCounts`, `unsupportedResourceCounts`,
+    `noPriceResourceCounts`, totals, estimated/unestimated usage counts, and
+    `pricesNotFoundList` (`resource_type.component` keys without a price) when
+    there are any;
+  - `installId`: a random UUID kept in the CLI's state file. Each cost container
+    starts empty, so every run sends a new one.
+
+  It does not contain file contents, resource names, tags, the spec or the
+  prompt. It is tied to your account by the API key header, like every call.
+- **Never blocks a run.** No key, a timeout, a CLI error or a missing image
+  records "Cost unavailable" with the reason, and the run still reaches READY.
+- **Cache**: an estimate is reused for 24 hours by any run whose files are
+  byte-identical and priced by the same CLI version.
+- Variables without defaults (container image) stay unset: v0.10 ignores
+  them and no price depends on them.
 
 ## What this does not do
 

@@ -70,8 +70,9 @@ make api         HTTP API on 127.0.0.1:8000 (needs make db, migrate, seed)
 make web         frontend dev server on localhost:5173 (VITE_API_BASE)
 make api-types   regenerate frontend/src/api/schema.d.ts (CI checks it)
 make sandbox     build the sandbox image
+make infracost   build the cost image (native arch; Infracost v0.10 CLI)
 make test-integration  build the image, run Docker tests (marker: docker)
-make test-acceptance   worker crash/recovery test (markers: docker and db; needs make db)
+make test-acceptance   worker crash/recovery and cost tests (markers: docker and db; needs make db)
 make lock-sandbox      re-lock checkov deps with hashes (sandbox/requirements.txt)
 make test-llm    one live Gemini test (marker: llm; needs LLM_API_KEY; not in CI)
 make eval        parser evals with the real API (backend/evals; not in CI)
@@ -121,7 +122,13 @@ Each finding records its `reason` and `decision` when classified, locked or stop
 `GET /runs/{id}/findings?attempt=N` adds `validated` (scan completed), `fixed` (linked to an
 applied patch) and `no_longer_reported` (`app/findings/report.py`).
 The `parsed` event names the model (`fake` for the fake provider; `LLM_FAKE_SPEC`).
-ESTIMATING is a STUB that records cost as unavailable.
-Sandbox containers carry `infrapilot.sandbox=1` and `infrapilot.run_id` labels;
+ESTIMATING runs the Infracost v0.10 CLI (`app/integrations/infracost.py`, image
+`infracost/`, `make infracost`) on the final attempt's files with `INFRACOST_API_KEY`;
+the cost container has egress and that one secret. No key, timeout, CLI error or
+Docker error records `cost` as `{source: "unavailable", reason, message}` and the run
+still reaches READY; a `cost` event either way. Estimates are reused for 24 h by
+byte-identical files (`files_hash`) and the same CLI version. Cost tab on the run page.
+Sandbox containers carry `infrapilot.sandbox=1` and `infrapilot.run_id` labels
+(cost containers `infrapilot.infracost=1` and `infrapilot.run_id`);
 nothing removes orphaned containers yet (future: remove only containers whose
 run is finished or stale in the database).

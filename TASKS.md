@@ -137,7 +137,8 @@ Blueprint: sections 4, 7, 9, 11.
 
 ### Task 15: Infracost estimate
 - A second, tiny image with egress allowed and only the Infracost key
-  (worker env). No files from the user's machine, no other secrets.
+  (`INFRACOST_API_KEY` from the worker env: the dashboard's "CLI v0.1 token"
+  for the v0.10 CLI). No files from the user's machine, no other secrets.
 - ESTIMATING runs it on the final files; on any failure records cost as
   unavailable and continues (never blocks). Cache results per spec hash.
 - `app/integrations/infracost.py`; Cost tab with the label "Infracost
