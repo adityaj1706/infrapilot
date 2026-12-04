@@ -4,7 +4,7 @@ A finding present in an earlier attempt and absent from the target attempt
 has disappeared. `fixed_by_repair` keeps the ones linked to the applied patch
 that targeted them; `no_longer_reported` keeps the rest, which no patch can
 be credited for. The link is by spec path (the field the rule sets for that
-finding in the attempt's spec), not by check id: the eight public-access
+finding in the attempt's spec), not by check id: the four public-access
 checks share one patch, which names only the first.
 
 Both are empty unless the target attempt's scan completed (`scan_completed`):

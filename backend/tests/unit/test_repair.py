@@ -21,7 +21,7 @@ from app.spec.models import InfraSpec
 
 def spec(**over) -> InfraSpec:
     data = {"name": "demo", "network": {"nat_gateway": "none"},
-            "buckets": [{"name": "assets", "encryption": False}]}
+            "buckets": [{"name": "assets", "versioning": False}]}
     data.update(over)
     return InfraSpec.model_validate(data)
 
@@ -33,13 +33,13 @@ def finding(check: str, resource: str = "aws_s3_bucket.assets", cls: C = C.AUTO_
 # --- rule -> patch ------------------------------------------------------------
 
 def test_auto_fix_rule_becomes_a_patch():
-    plan = plan_repair(spec(), [finding("CKV_AWS_19")])
-    assert [p.path for p in plan.applied] == ["/buckets/0/encryption"]
+    plan = plan_repair(spec(), [finding("CKV_AWS_21")])
+    assert [p.path for p in plan.applied] == ["/buckets/0/versioning"]
     assert plan.applied[0].value is True and plan.applied[0].by == "rule"
-    assert plan.applied[0].finding == "CKV_AWS_19"
-    assert plan.spec.buckets[0].encryption is True and not plan.rejected
+    assert plan.applied[0].finding == "CKV_AWS_21"
+    assert plan.spec.buckets[0].versioning is True and not plan.rejected
     # failing input: the same finding on an already-secure spec makes no patch
-    assert not plan_repair(plan.spec, [finding("CKV_AWS_19")]).applied
+    assert not plan_repair(plan.spec, [finding("CKV_AWS_21")]).applied
 
 
 def test_database_check_maps_to_its_field():
@@ -52,7 +52,7 @@ def test_database_check_maps_to_its_field():
 def test_public_access_checks_collapse_to_one_patch_on_the_right_bucket():
     s = spec(buckets=[{"name": "one"}, {"name": "two", "public_read": True}])
     fs = [finding(c, resource="aws_s3_bucket_public_access_block.two")
-          for c in ("CKV_AWS_53", "CKV_AWS_54", "CKV2_AWS_6")]
+          for c in ("CKV_AWS_56", "CKV_AWS_54", "CKV2_AWS_6")]
     plan = plan_repair(s, fs)
     assert [p.path for p in plan.applied] == ["/buckets/1/public_read"]
     assert plan.spec.buckets[1].public_read is False and plan.spec.buckets[0].public_read is False
@@ -62,14 +62,14 @@ def test_public_access_checks_collapse_to_one_patch_on_the_right_bucket():
 
 def test_patch_on_explicit_path_is_refused_and_finding_needs_user():
     s = spec(buckets=[{"name": "site", "public_read": True}], explicit=["/buckets/0/public_read"])
-    plan = plan_repair(s, [finding("CKV_AWS_53", resource="aws_s3_bucket.site")])
+    plan = plan_repair(s, [finding("CKV_AWS_56", resource="aws_s3_bucket.site")])
     assert not plan.applied
     assert [r.why for r in plan.rejected] == ["locked_by_user"]
     assert plan.spec.buckets[0].public_read is True  # unchanged
     assert [f.finding_class for f in plan.findings] == [C.NEEDS_USER]
     # failing input: without the lock the same finding is applied, not escalated
     s2 = spec(buckets=[{"name": "site", "public_read": True}])
-    plan2 = plan_repair(s2, [finding("CKV_AWS_53", resource="aws_s3_bucket.site")])
+    plan2 = plan_repair(s2, [finding("CKV_AWS_56", resource="aws_s3_bucket.site")])
     assert plan2.applied and plan2.findings[0].finding_class is C.AUTO_FIX
 
 
@@ -83,7 +83,7 @@ def test_check_without_a_rule_or_mapping_makes_no_patch():
 
 
 def test_resource_naming_no_component_is_dropped():
-    plan = plan_repair(spec(), [finding("CKV_AWS_19", resource="aws_s3_bucket.ghost")])
+    plan = plan_repair(spec(), [finding("CKV_AWS_21", resource="aws_s3_bucket.ghost")])
     assert not plan.applied and not plan.rejected  # 'ghost' is no bucket in this spec
 
 
@@ -95,8 +95,8 @@ def test_auto_fix_table_matches_the_rule_table():
 
 
 def test_auto_fixable_excludes_llm_fix_and_user_findings():
-    fs = [finding("CKV_AWS_19"), finding("X", cls=C.LLM_FIX), finding("Y", cls=C.NEEDS_USER)]
-    assert [f.check_id for f in auto_fixable(fs)] == ["CKV_AWS_19"]
+    fs = [finding("CKV_AWS_21"), finding("X", cls=C.LLM_FIX), finding("Y", cls=C.NEEDS_USER)]
+    assert [f.check_id for f in auto_fixable(fs)] == ["CKV_AWS_21"]
 
 
 # --- stop rules ---------------------------------------------------------------
@@ -106,7 +106,7 @@ PATCH = ["a non-empty applied list"]
 
 def stop(prev=None, cur=None, applied=PATCH, new_hash="h2", seen=frozenset({"h1"}), attempt_no=1):
     return stop_reason(attempt_no=attempt_no, max_attempts=3, prev_findings=prev,
-                       cur_findings=cur if cur is not None else [finding("CKV_AWS_19")],
+                       cur_findings=cur if cur is not None else [finding("CKV_AWS_21")],
                        applied=applied, new_hash=new_hash, seen_hashes=seen)
 
 
@@ -128,21 +128,21 @@ def test_attempt_cap_stops_even_with_a_patch():
 
 
 def test_fixable_count_not_dropping_stops():
-    prev = [finding("CKV_AWS_19"), finding("CKV_AWS_21")]
+    prev = [finding("CKV_AWS_70"), finding("CKV_AWS_21")]
     # same fixable count as prev: no progress, so stop even with a fresh patch
     assert stop(prev=prev, cur=list(prev)) == "no_progress"
     # failing input: a real drop keeps the loop going
-    assert stop(prev=prev, cur=[finding("CKV_AWS_19")]) is None
+    assert stop(prev=prev, cur=[finding("CKV_AWS_70")]) is None
 
 
 def test_progress_ignores_user_decisions_and_llm_fix():
-    locked = finding("CKV_AWS_53", "aws_s3_bucket_public_access_block.assets", C.NEEDS_USER)
+    locked = finding("CKV_AWS_56", "aws_s3_bucket_public_access_block.assets", C.NEEDS_USER)
     open_llm = finding("CKV_AWS_999", cls=C.LLM_FIX)
-    prev = [locked, open_llm, finding("CKV_AWS_19"), finding("CKV_AWS_21")]
+    prev = [locked, open_llm, finding("CKV_AWS_70"), finding("CKV_AWS_21")]
     # 2 -> 1 auto_fix is progress, whatever else stays open
     assert stop(prev=prev, cur=[locked, open_llm, finding("CKV_AWS_21")]) is None
     # an llm_fix finding appearing is not a reason to keep going or to stop
-    assert stop(prev=prev, cur=[locked, open_llm, open_llm, finding("CKV_AWS_19"),
+    assert stop(prev=prev, cur=[locked, open_llm, open_llm, finding("CKV_AWS_70"),
                                finding("CKV_AWS_21")]) == "no_progress"
 
 

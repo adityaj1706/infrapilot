@@ -43,17 +43,12 @@ class Fix:
 # the field should hold; applying it is a no-op (dropped as `no_change`) when
 # the field already has it, so a patch is only ever a real change.
 AUTO_FIX: dict[str, Fix] = {
-    # buckets: /buckets/N/{encryption,versioning,public_read}
-    "CKV_AWS_19": Fix("buckets", "encryption", True),
+    # buckets: /buckets/N/{versioning,public_read}
     "CKV_AWS_21": Fix("buckets", "versioning", True),
-    "CKV_AWS_53": Fix("buckets", "public_read", False),
     "CKV_AWS_54": Fix("buckets", "public_read", False),
-    "CKV_AWS_55": Fix("buckets", "public_read", False),
     "CKV_AWS_56": Fix("buckets", "public_read", False),
     "CKV2_AWS_6": Fix("buckets", "public_read", False),
     "CKV_AWS_70": Fix("buckets", "public_read", False),
-    "CKV_AWS_20": Fix("buckets", "public_read", False),
-    "CKV_AWS_57": Fix("buckets", "public_read", False),
     # databases: /databases/N/{backup_days,deletion_protection}
     "CKV_AWS_133": Fix("databases", "backup_days", 7),
     "CKV_AWS_293": Fix("databases", "deletion_protection", True),
@@ -112,7 +107,7 @@ def patch_path(spec: InfraSpec, finding: Finding) -> str | None:
 
 def _candidate_patches(spec: InfraSpec, findings: list[Finding]) -> tuple[list[Patch], dict[str, list[str]]]:
     """One patch per field to fix (deduplicated by path), plus the finding keys
-    each path covers. The eight public-access checks collapse to one patch."""
+    each path covers. The four public-access checks collapse to one patch."""
     by_path: dict[str, dict] = {}
     for f in findings:
         if f.finding_class is not C.AUTO_FIX:

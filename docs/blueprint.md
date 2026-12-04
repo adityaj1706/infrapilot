@@ -150,7 +150,7 @@ stateDiagram-v2
   "explicit_paths": ["/databases/0/engine"],
   "attempt": 2,
   "seen_spec_hashes": ["a1f3", "9c0e"],
-  "patches": [{"attempt": 1, "path": "/buckets/0/encryption", "from": false, "to": true, "by": "rule", "finding": "CKV_AWS_19"}],
+  "patches": [{"attempt": 1, "path": "/buckets/0/versioning", "from": false, "to": true, "by": "rule", "finding": "CKV_AWS_21"}],
   "open_findings": [ ],
   "cost": null
 }
