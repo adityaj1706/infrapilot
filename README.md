@@ -36,7 +36,7 @@ make web                                               # 3: UI on http://localho
 
 Open http://localhost:5173, create a project, click an example prompt and
 Submit. The run page shows the live timeline (SSE), the parsed spec with
-"You asked" / "Assumed" tags, and the generated files.
+"You asked" / "Assumed" tags and its assumptions and notes, and the generated files.
 
 - `VITE_API_BASE` sets the API the UI calls (default `http://127.0.0.1:8000/api`);
   put it in `frontend/.env.local` or the environment before `make web`.
@@ -148,6 +148,26 @@ cannot catch a value the model changed while still listing its pointer, so
 read the values, not only the tags. "Re-run with changes" (a corrected child
 run, blueprint sections 11 and 8) is not built yet.
 Details are in `backend/evals/README.md`.
+
+**`encryption: false` does not make an unencrypted bucket.** Since January
+2023, S3 encrypts every new object with S3-managed keys (SSE-S3), and that
+cannot be switched off. `encryption: false` only leaves out the explicit
+`aws_s3_bucket_server_side_encryption_configuration` resource. The parser
+adds this to the spec's assumptions whenever a bucket has `encryption: false`
+("S3 encrypts all new objects by default (SSE-S3); this only omits the
+explicit configuration."), and the Spec tab shows it under "Assumptions and
+notes". For the same reason Checkov's CKV_AWS_19 never fails on these
+templates, so no repair turns encryption on.
+
+**Automatic repair rules are tested against real Checkov.** The repair loop
+fixes seven checks (versioning off, four public-access checks, backups off,
+deletion protection off). `make test-integration` renders, for each one, a
+spec with the problem present and asserts that the sandbox's Checkov reports
+it, and that it stops reporting it once the field is fixed
+(`tests/integration/test_rule_liveness_docker.py`). Five former rules could
+never fire on these templates and are retired, each with its reason, in
+`RETIRED` in `backend/app/findings/rules.py`. The same test fails if one of
+them starts firing again.
 
 ## What this does not do
 

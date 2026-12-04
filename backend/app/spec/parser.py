@@ -13,7 +13,8 @@ raises LLMUnavailable.
 One deadline covers the whole parse (every call, backoff, the re-ask and the
 fallback). Each call's timeout is capped by the time left; when none is left
 the parse raises LLMUnavailable. The parser never edits the model's values:
-it validates them or asks again.
+it validates them or asks again. It only appends fixed notes to
+`assumptions` (add_notes), facts about AWS the user should see.
 
 The schema sent is Pydantic's with every "default" keyword removed (see
 llm_schema). Pydantic still applies the defaults when it validates, and
@@ -201,12 +202,37 @@ def _problems(exc: ValidationError | ValueError) -> list[str]:
     return [f"output is not valid JSON: {exc}"]
 
 
+# S3 applies SSE-S3 to every new object, so `encryption: false` cannot produce
+# an unencrypted bucket; it only leaves out the explicit configuration resource.
+# Said once in the spec, not left for the user to infer from a template.
+SSE_DEFAULT_NOTE = ("S3 encrypts all new objects by default (SSE-S3); "
+                    "this only omits the explicit configuration.")
+MAX_ASSUMPTIONS = 20  # InfraSpec.assumptions max_length
+
+
+def add_notes(spec: InfraSpec) -> InfraSpec:
+    """Append the fixed notes the spec calls for to `assumptions`.
+
+    Idempotent. At the cap, the note replaces the model's last assumption:
+    a fact about what will be built outranks a guess about the request.
+    """
+    names = [b.name for b in spec.buckets if not b.encryption]
+    if not names:
+        return spec
+    subject = f"Bucket {names[0]} has" if len(names) == 1 else f"Buckets {', '.join(names)} have"
+    note = f"{subject} encryption: false. {SSE_DEFAULT_NOTE}"
+    if note in spec.assumptions:
+        return spec
+    assumptions = [*spec.assumptions[:MAX_ASSUMPTIONS - 1], note]
+    return InfraSpec.model_validate({**spec.model_dump(), "assumptions": assumptions})
+
+
 def _validate(output: str) -> InfraSpec:
     """Raise ValidationError, or ValueError for output that is not a JSON object."""
     data = json.loads(output)  # JSONDecodeError is a ValueError
     if not isinstance(data, dict):
         raise ValueError("expected a JSON object")
-    return InfraSpec.model_validate(data)
+    return add_notes(InfraSpec.model_validate(data))
 
 
 class _Budget:
