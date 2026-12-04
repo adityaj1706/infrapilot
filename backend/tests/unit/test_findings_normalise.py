@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from app.findings.models import FindingClass
+from app.findings.models import Finding, FindingClass
 from app.findings.normalise import (
     NormaliseError,
     checkov_findings,
@@ -14,8 +14,9 @@ from app.findings.normalise import (
     fmt_findings,
     validate_findings,
 )
-from app.findings.rules import RULES, classify
+from app.findings.rules import PUBLIC_PROD_LB, RULES, classify, classify_for_spec
 from app.sandbox.runner import SandboxResult, StepResult
+from app.spec.models import InfraSpec
 
 TOOLS = Path(__file__).parent.parent / "fixtures" / "tools"
 C = FindingClass
@@ -156,3 +157,39 @@ def test_result_reads_only_steps_that_ran_to_completion():
 def test_every_rule_documents_its_reason():
     assert all(rule.reason for rule in RULES.values())
     assert {r.finding_class for r in RULES.values()} >= {C.AUTO_FIX, C.NEEDS_USER, C.ACCEPTED_BASELINE}
+
+
+# --- environment-aware classification (public prod load balancers) ------------
+
+def _lb_finding(check_id: str, resource: str = "aws_lb.web"):
+    rule = RULES[check_id]
+    return Finding(tool="checkov", check_id=check_id, severity=rule.severity, resource=resource,
+                   finding_class=rule.finding_class)
+
+
+def _service_spec(environment: str, public: bool = True):
+    return InfraSpec.model_validate({"name": "shop", "environment": environment,
+                                     "network": {"nat_gateway": "single"},
+                                     "services": [{"name": "web", "public": public}]})
+
+
+def test_public_prod_load_balancer_turns_waf_and_access_logs_into_decisions():
+    findings = [_lb_finding("CKV2_AWS_28"), _lb_finding("CKV_AWS_91"), _lb_finding("CKV_AWS_150")]
+    out = classify_for_spec(_service_spec("prod"), findings)
+    assert [(f.check_id, f.finding_class.value, f.severity) for f in out] == [
+        ("CKV2_AWS_28", "needs_user", "medium"),
+        ("CKV_AWS_91", "needs_user", "medium"),
+        ("CKV_AWS_150", "accepted_baseline", "low"),  # not in the list: unchanged
+    ]
+    # The default (no spec context) stays the documented baseline.
+    assert all(RULES[c].finding_class.value == "accepted_baseline" for c in PUBLIC_PROD_LB)
+
+
+@pytest.mark.parametrize(("environment", "public", "resource"), [
+    ("staging", True, "aws_lb.web"),     # not production
+    ("prod", False, "aws_lb.web"),       # internal load balancer
+    ("prod", True, "aws_lb.other"),      # not this spec's public service
+])
+def test_waf_stays_baseline_outside_public_prod(environment, public, resource):
+    out = classify_for_spec(_service_spec(environment, public), [_lb_finding("CKV2_AWS_28", resource)])
+    assert out[0].finding_class.value == "accepted_baseline"

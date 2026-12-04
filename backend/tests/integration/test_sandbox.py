@@ -25,6 +25,7 @@ from app.sandbox.runner import (
 )
 from app.spec.models import InfraSpec
 from app.terraform.renderer import render
+from tests.integration.netcheck import NET_PROBE, isolation_problems
 
 pytestmark = pytest.mark.docker
 
@@ -114,29 +115,11 @@ def test_broken_tf_gives_structured_failure(client, case):
 
 
 # 3. A network call inside a container with the same settings fails.
-NET_PROBE = """
-import json, socket
-out = {"interfaces": [n for _, n in socket.if_nameindex()]}
-for label, fn in [
-    ("dns", lambda: socket.getaddrinfo("registry.terraform.io", 443)),
-    ("tcp", lambda: socket.create_connection(("1.1.1.1", 443), timeout=5)),
-]:
-    try:
-        fn()
-        out[label] = "ok"
-    except OSError as exc:
-        out[label] = f"failed: {exc}"
-print(json.dumps(out))
-"""
-
-
 def test_network_call_fails(client):
     code, out, err = run_command(client, ["python", "-c", NET_PROBE])
     assert code == 0, err
     probe = json.loads(out)
-    assert probe["dns"].startswith("failed"), probe
-    assert probe["tcp"].startswith("failed"), probe
-    assert probe["interfaces"] == ["lo"], probe
+    assert isolation_problems(probe) == [], probe
 
 
 def test_container_settings_applied(client):

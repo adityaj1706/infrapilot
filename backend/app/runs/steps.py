@@ -25,6 +25,7 @@ from sqlalchemy.dialects.postgresql import insert
 from app.findings.models import Finding
 from app.findings.normalise import NormaliseError, findings_from_result
 from app.findings.repair import auto_fixable, plan_repair, stop_reason
+from app.findings.rules import classify_for_spec
 from app.models.tables import Artifact, Run, RunAttempt, RunEvent
 from app.runs.states import MAX_REPAIR_ATTEMPTS, RunStatus
 from app.sandbox import outcome as sandbox_outcome
@@ -197,6 +198,8 @@ def validating(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
     if result is not None:
         try:
             finding_objs = findings_from_result(result)
+            if run.spec is not None:  # e.g. a public prod load balancer without a WAF
+                finding_objs = classify_for_spec(InfraSpec.model_validate(run.spec), finding_objs)
         except NormaliseError as exc:
             # An unreadable report could hide findings: never treat it as clean.
             err = err or error(S.VALIDATING, "sandbox_error", f"tool report unreadable: {exc}")

@@ -295,6 +295,26 @@ def test_grant_becomes_least_privilege_iam_on_the_task_role(mode, present, absen
     assert "aws_s3_bucket.data.arn" in body
 
 
+def test_tasks_may_send_only_https_out_and_postgres_to_their_database():
+    files = render(InfraSpec.model_validate({
+        "name": "demo", "network": {"nat_gateway": "single"},
+        "services": [{"name": "api"}], "databases": [{"name": "main"}],
+    }))
+    hcl = files["service_api.tf"]
+    egress = re.findall(r'^resource "aws_vpc_security_group_egress_rule" "api_svc[^"]*"', hcl, re.M)
+    assert len(egress) == 2  # nothing else leaves the tasks
+    https = resource_block(hcl, "aws_vpc_security_group_egress_rule", "api_svc_https")
+    assert arg(https, "ip_protocol") == '"tcp"' and arg(https, "from_port") == "443"
+    assert arg(https, "to_port") == "443"
+    pg = resource_block(hcl, "aws_vpc_security_group_egress_rule", "api_svc_to_main")
+    assert arg(pg, "referenced_security_group_id") == "aws_security_group.main_db.id"
+    assert arg(pg, "from_port") == "5432" and "cidr_ipv4" not in pg
+    assert '"-1"' not in hcl  # no all-protocol rule anywhere
+    # Without a database there is no PostgreSQL rule.
+    alone = render(spec_with_service({"name": "api"}))["service_api.tf"]
+    assert "api_svc_to_" not in alone and "api_svc_https" in alone
+
+
 def test_two_services_each_reach_the_database_and_only_their_own_grants():
     files = render(load(FIXTURES / "specs" / "two-services.json"))
     api, worker = files["service_api.tf"], files["service_worker.tf"]

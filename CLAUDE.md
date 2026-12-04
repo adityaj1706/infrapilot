@@ -102,7 +102,9 @@ Worker (`python -m app.runs.worker`, `python -m app.runs.enqueue --prompt`):
 PARSING calls the LLM (`app/spec/parser.py`, `app/integrations/llm.py`; Gemini,
 or `LLM_PROVIDER=fake` for the fixed `DEMO_SPEC`); unsupported-only prompts end
 REJECTED. Services render `service_<name>.tf` (ECS Fargate, ALB, autoscaling, task
-role with least-privilege grants) and `variables.tf` (image, optional certificate).
+role with least-privilege grants; task egress is TCP 443 plus 5432 to its database)
+and `variables.tf` (image, optional certificate). `rules.classify_for_spec` makes
+WAF and ALB access logs `needs_user` for a public service in `prod`.
 VALIDATING stores classified findings on the attempt (`app/findings/normalise.py`,
 `rules.py`: every check firing on the templates has a rule; an unknown check is
 `llm_fix`; an unreadable report fails the run). Any `auto_fix` finding goes to

@@ -106,7 +106,14 @@ cd backend && .venv/bin/python -m app.runs.worker &
   `grants` give it read or read-write access to a bucket. The container image
   and an optional ACM certificate are Terraform variables you set at apply
   time: without a certificate the load balancer serves HTTP only; with one it
-  adds HTTPS and port 80 redirects to it.
+  adds HTTPS and port 80 redirects to it. Tasks may send only HTTPS (443) out,
+  plus PostgreSQL to their own database; an app that calls other ports needs
+  its own egress rule. For a public service in `prod`, a missing WAF and
+  missing load balancer access logs are shown as decisions for you, not as
+  accepted defaults.
+- Known limits of the service template: an internal load balancer accepts
+  traffic from the whole VPC (the spec has no "who calls whom"), and each
+  service gets its own ECS cluster.
 - Anything else (other clouds, caches, queues, Kubernetes, ...) is listed as
   unsupported. If nothing in the prompt is supported, the run ends REJECTED
   with the reasons.

@@ -15,7 +15,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from app.findings.models import FindingClass
+from app.findings.models import Finding, FindingClass
+from app.spec.models import InfraSpec
 
 C = FindingClass
 Severity = Literal["low", "medium", "high"]
@@ -107,3 +108,33 @@ NO_RULE = Rule(C.LLM_FIX, "medium", "no rule for this check")
 
 def classify(check_id: str) -> Rule:
     return RULES.get(check_id, NO_RULE)
+
+
+# A public load balancer in production: these baseline skips become the user's
+# decision, because the stack faces the internet with real traffic. Dev and
+# staging keep the baseline. Medium, like the HTTP-only findings: shown for a
+# decision, not (yet) blocking approval.
+PUBLIC_PROD_LB: dict[str, Rule] = {
+    "CKV2_AWS_28": Rule(C.NEEDS_USER, "medium",
+                         "public production load balancer has no WAF web ACL: attach one or accept"),
+    "CKV_AWS_91": Rule(C.NEEDS_USER, "medium",
+                        "public production load balancer has no access logs: add a log bucket or accept"),
+}
+
+
+def classify_for_spec(spec: InfraSpec, findings: list[Finding]) -> list[Finding]:
+    """Findings whose class depends on the spec, not only on the check.
+
+    Only the checks in PUBLIC_PROD_LB, only in `prod`, and only on the load
+    balancer of a public service (`aws_lb.<service name>`) change class.
+    """
+    if spec.environment != "prod":
+        return findings
+    public_lbs = {f"aws_lb.{s.name}" for s in spec.services if s.public}
+    out = []
+    for f in findings:
+        rule = PUBLIC_PROD_LB.get(f.check_id)
+        if f.tool == "checkov" and rule is not None and f.resource in public_lbs:
+            f = f.model_copy(update={"finding_class": rule.finding_class, "severity": rule.severity})
+        out.append(f)
+    return out

@@ -135,12 +135,16 @@ resource "aws_vpc_security_group_ingress_rule" "worker_svc_from_alb" {
   to_port                      = 8080
 }
 
-# Outbound for image pulls (through the NAT gateway) and reaching the database.
-resource "aws_vpc_security_group_egress_rule" "worker_svc_all" {
+# Outbound HTTPS only: image pulls (registry and S3 layers, through the NAT
+# gateway), CloudWatch Logs and other AWS APIs. DNS to the VPC resolver needs
+# no rule: security groups do not filter it.
+resource "aws_vpc_security_group_egress_rule" "worker_svc_https" {
   security_group_id = aws_security_group.worker_svc.id
-  description       = "Outbound for image pulls and database access"
+  description       = "HTTPS out: image pulls, logs, AWS APIs"
   cidr_ipv4         = "0.0.0.0/0"
-  ip_protocol       = "-1"
+  ip_protocol       = "tcp"
+  from_port         = 443
+  to_port           = 443
 }
 
 # --- Load balancer ---------------------------------------------------------

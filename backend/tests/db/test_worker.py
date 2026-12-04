@@ -828,3 +828,19 @@ def test_a_locked_finding_does_not_stop_a_repair_that_made_progress(committed_en
 
     assert run.attempt_count == 3
     assert run.spec["buckets"][2]["encryption"] is True
+
+
+@pytest.mark.parametrize(("environment", "expected"),
+                         [("prod", "needs_user"), ("staging", "accepted_baseline")])
+def test_validating_classifies_by_environment(committed_engine, environment, expected):
+    """VALIDATING passes the spec to classify_for_spec: a public prod load balancer
+    without a WAF is the user's decision; in staging it stays the baseline."""
+    eng = committed_engine
+    run_id = new_run(eng)
+    spec = InfraSpec.model_validate({"name": "shop", "environment": environment,
+                                     "network": {"nat_gateway": "single"},
+                                     "services": [{"name": "web", "public": True}]})
+    run = run_with(eng, run_id, spec, ScriptedSandbox(checkov_report(("CKV2_AWS_28", "aws_lb.web"))))
+    assert run.status == "READY"
+    assert [(f["check_id"], f["finding_class"]) for f in attempt_findings(eng, run_id)] == [
+        ("CKV2_AWS_28", expected)]
