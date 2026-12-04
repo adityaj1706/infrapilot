@@ -75,9 +75,13 @@ def test_run_step_timeout_kills_whole_process_group(work):
 
 
 def alive(pid: int) -> bool:
+    # Linux only: without /proc (macOS) this always says False, and the timing
+    # assertion in the test is what catches a leftover child there.
     try:
         state = Path(f"/proc/{pid}/status").read_text()
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
+        # Gone; or it exited between open() and read(), which Linux reports
+        # as ESRCH (ProcessLookupError). That race made CI flaky once.
         return False
     return "\nState:\tZ" not in state  # a zombie is dead, just not yet reaped
 
