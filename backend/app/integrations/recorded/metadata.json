@@ -1,0 +1,7 @@
+{
+  "prompt": "A private S3 bucket called release-artifacts, and a Postgres 16 database called orders on db.t4g.small with 50 GB of storage.",
+  "llm_model": "gemini-3.6-flash",
+  "llm_recorded_at": "2026-12-05T23:20:00+00:00",
+  "infracost_version": "v0.10.54",
+  "infracost_recorded_at": "2026-12-05T23:26:00+00:00"
+}

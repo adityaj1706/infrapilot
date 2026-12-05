@@ -4,6 +4,7 @@ import json
 import logging
 import threading
 import time
+import types
 from datetime import timedelta
 
 import pytest
@@ -222,7 +223,8 @@ def test_cli_flags_reach_the_worker(monkeypatch):
         raise AssertionError("not called")
 
     monkeypatch.setattr(worker_mod, "Worker", FakeWorker)
-    monkeypatch.setattr(worker_mod, "get_settings", lambda: None)  # no DATABASE_URL in CI's unit job
+    # No DATABASE_URL in CI's unit job: a stand-in with the one field main() reads itself.
+    monkeypatch.setattr(worker_mod, "get_settings", lambda: types.SimpleNamespace(replay_mode=False))
     monkeypatch.setattr(worker_mod, "make_parse", lambda settings: parse)
 
     def estimate(files, run_id):
@@ -237,7 +239,8 @@ def test_cli_flags_reach_the_worker(monkeypatch):
                             "--orphan-max-age", "900"]) == 0
     sweep = seen.pop("cleanup")
     assert seen == {"parse": parse, "estimate": estimate, "publish": no_publish, "stale_after_s": 3.0,
-                    "heartbeat_s": 1.0, "idle_s": 0.5, "max_recoveries": 2, "cleanup_interval_s": 60.0}
+                    "heartbeat_s": 1.0, "idle_s": 0.5, "max_recoveries": 2, "cleanup_interval_s": 60.0,
+                    "replay": False}
     # The sweep uses the worker's own stale threshold, so it never removes a
     # container whose run this worker's claim would still consider held.
     assert sweep.func is worker_mod.container_cleanup.sweep and sweep.args == (engine,)
@@ -316,3 +319,63 @@ def test_log_lines_are_json_with_run_context_and_drop_unknown_extras():
     line = json.loads(JsonFormatter().format(rec))
     assert line["run_id"] == RUN_ID and line["status"] == "READY" and line["msg"] == "status READY"
     assert "secret" not in json.dumps(line)
+
+
+# --- replay mode --------------------------------------------------------------
+
+
+def _replay_main(monkeypatch, settings):
+    """Run worker.main with `settings`; returns (exit code, Worker kwargs or None)."""
+    seen: dict = {}
+
+    class FakeWorker:
+        def __init__(self, engine, **kw):
+            seen.update(kw)
+
+        def run_forever(self, stop):
+            pass
+
+    class FakeEngine:
+        def dispose(self):
+            pass
+
+    def real_service(*a, **k):
+        raise AssertionError("a real LLM, Infracost or GitHub client was built in replay mode")
+
+    monkeypatch.setattr(worker_mod, "Worker", FakeWorker)
+    monkeypatch.setattr(worker_mod, "get_settings", lambda: settings)
+    for name in ("make_parse", "make_estimate", "make_publish"):
+        monkeypatch.setattr(worker_mod, name, real_service)
+    monkeypatch.setattr("app.core.db.make_engine", lambda: FakeEngine())
+    monkeypatch.setattr("app.core.logging.configure_logging", lambda: None)  # keep caplog's handler
+    return worker_mod.main([]), (seen or None)
+
+
+def test_replay_mode_wires_only_recorded_and_fake_services(monkeypatch):
+    from app.integrations import replay
+
+    settings = Settings(_env_file=None, database_url="postgresql://unused", replay_mode=True,
+                        llm_provider="gemini", llm_api_key="would-be-real", infracost_api_key="ico-unused")
+    code, kw = _replay_main(monkeypatch, settings)
+    assert code == 0 and kw is not None
+    assert kw["replay"] is True
+    assert kw["estimate"] is replay.replay_estimate and kw["publish"] is replay.replay_publish
+    assert kw["parse"]("anything").model == replay.REPLAY_MODEL
+
+
+@pytest.mark.parametrize("token", ["ghp_realish", "  x  "])
+def test_replay_mode_refuses_to_start_with_a_github_token(monkeypatch, caplog, token):
+    settings = Settings(_env_file=None, database_url="postgresql://unused", replay_mode=True,
+                        github_token=token)
+    with caplog.at_level(logging.ERROR, logger="app.runs.worker"):
+        code, kw = _replay_main(monkeypatch, settings)
+    assert code == 2 and kw is None  # no worker was built
+    assert "GITHUB_TOKEN" in caplog.text and token.strip() not in caplog.text
+
+
+@pytest.mark.parametrize("token", [None, "", "   "])
+def test_replay_mode_starts_without_a_token(monkeypatch, token):
+    settings = Settings(_env_file=None, database_url="postgresql://unused", replay_mode=True,
+                        github_token=token)
+    assert _replay_main(monkeypatch, settings)[0] == 0
+

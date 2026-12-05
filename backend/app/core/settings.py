@@ -7,10 +7,10 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import SecretStr
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import SecretStr, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 # backend/app/core/settings.py -> repo root
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -46,6 +46,44 @@ class Settings(BaseSettings):
     # Optional: without it, approved runs return to READY with "GitHub token not
     # configured". Only the worker reads it; it is sent only to api.github.com.
     github_token: SecretStr | None = None
+
+    # REPLAY_MODE=1 (worker only): recorded LLM and Infracost responses and a fake
+    # publisher (app.integrations.replay); the sandbox stays real. The worker
+    # refuses to start if GITHUB_TOKEN is also set.
+    replay_mode: bool = False
+
+
+# The Vite dev server, by either host name (a browser treats them as different origins).
+DEFAULT_CORS_ORIGINS = ("http://localhost:5173", "http://127.0.0.1:5173")
+
+
+class ApiSettings(BaseSettings):
+    """The API's own settings. Separate from Settings because the app (and its CORS
+    middleware) is built without a database, e.g. by `make api-types` in CI."""
+
+    model_config = SettingsConfigDict(env_file=_REPO_ROOT / ".env", extra="ignore")
+
+    # CORS_ORIGINS: comma-separated exact origins (scheme://host:port), e.g. the
+    # e2e API allows only http://localhost:5174.
+    cors_origins: Annotated[tuple[str, ...], NoDecode] = DEFAULT_CORS_ORIGINS
+
+    @field_validator("cors_origins", mode="before")
+    @classmethod
+    def _split(cls, v: object) -> object:
+        if isinstance(v, str):
+            v = tuple(o.strip() for o in v.split(",") if o.strip())
+            if not v:
+                raise ValueError("CORS_ORIGINS must list at least one origin")
+        return v
+
+    @field_validator("cors_origins")
+    @classmethod
+    def _exact(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+        for origin in v:
+            # A wildcard or a path would not match what browsers send; refuse it loudly.
+            if origin == "*" or not origin.startswith(("http://", "https://")) or origin.count("/") != 2:
+                raise ValueError(f"not an exact origin: {origin!r}")
+        return v
 
 
 @lru_cache

@@ -25,6 +25,10 @@ PUBLISHED on success, back to READY with the error otherwise. Without a token
 the worker starts with one warning and every publish returns to READY with
 "GitHub token not configured".
 
+REPLAY_MODE=1 swaps the LLM, Infracost and GitHub for recorded responses and a
+fake publisher (app.integrations.replay); the sandbox stays real. Each run gets a
+`replay` event. The worker refuses to start if GITHUB_TOKEN is also set.
+
 Container cleanup (app.runs.cleanup) runs on start and every --cleanup-every
 seconds, between runs: it removes sandbox and cost containers whose run is
 finished or stale, or unknown to this database and older than --orphan-max-age.
@@ -51,6 +55,13 @@ from app.core.settings import Settings, get_settings
 from app.integrations.github import GitHubPublisher, PublishFn, not_configured
 from app.integrations.infracost import run_infracost
 from app.integrations.llm import LLMConfigError, make_clients
+from app.integrations.replay import (
+    REPLAY_MESSAGE,
+    make_replay_parse,
+    replay_conflicts,
+    replay_estimate,
+    replay_publish,
+)
 from app.models.tables import Run, RunEvent
 from app.runs import cleanup as container_cleanup
 from app.runs.states import RunStatus, assert_transition, can_transition
@@ -169,6 +180,7 @@ class Worker:
         max_recoveries: int = DEFAULT_MAX_RECOVERIES,
         cleanup: CleanupFn | None = None,  # None: no container cleanup (tests)
         cleanup_interval_s: float = container_cleanup.DEFAULT_INTERVAL_S,
+        replay: bool = False,  # label each run as replayed (REPLAY_MODE)
     ):
         if min(stale_after_s, heartbeat_s, idle_s, cleanup_interval_s) <= 0 or max_recoveries < 0:
             raise ValueError("intervals must be positive and max_recoveries non-negative")
@@ -187,6 +199,7 @@ class Worker:
         self.cleanup = cleanup
         self.cleanup_interval_s = cleanup_interval_s
         self._next_cleanup: float | None = None  # monotonic; None: not yet run
+        self.replay = replay
 
     # --- status changes (always inside a caller's transaction) -------------
 
@@ -263,6 +276,9 @@ class Worker:
             # A run is never held in QUEUED, so QUEUED needs no FAILED exit.
             if status == S.QUEUED:
                 self._set_status(conn, row.id, S.QUEUED, S.PARSING)
+                if self.replay:  # same transaction: no replayed run exists without its label
+                    conn.execute(insert(events).values(run_id=row.id, type="replay",
+                                                       payload={"message": REPLAY_MESSAGE}))
                 status = S.PARSING
             return Claimed(row.id, status)
 
@@ -416,19 +432,31 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     configure_logging()
     settings = get_settings()
-    try:
-        parse = make_parse(settings)
-    except LLMConfigError as exc:
-        log.error("cannot start: %s", exc)
-        return 2
-    estimate = make_estimate(settings)
-    if estimate is None:
-        log.warning("INFRACOST_API_KEY not set: runs will show \"Cost unavailable\"")
-    publish = make_publish(settings)
-    if publish is None:
-        log.warning("GITHUB_TOKEN not set: approved runs return to READY with "
-                    "\"GitHub token not configured\"")
-        publish = not_configured
+    estimate: EstimateFn | None
+    publish: PublishFn | None
+    if settings.replay_mode:
+        if conflicts := replay_conflicts(settings):
+            log.error("cannot start: REPLAY_MODE=1 with %s set; unset it (e.g. %s=) so a replayed "
+                      "run can never publish for real", ", ".join(conflicts), conflicts[0])
+            return 2
+        log.warning("REPLAY MODE: recorded LLM and Infracost responses, fake pull requests; "
+                    "LLM_PROVIDER and INFRACOST_API_KEY are ignored")
+        parse, estimate, publish = (make_replay_parse(settings.llm_deadline_s), replay_estimate,
+                                    replay_publish)
+    else:
+        try:
+            parse = make_parse(settings)
+        except LLMConfigError as exc:
+            log.error("cannot start: %s", exc)
+            return 2
+        estimate = make_estimate(settings)
+        if estimate is None:
+            log.warning("INFRACOST_API_KEY not set: runs will show \"Cost unavailable\"")
+        publish = make_publish(settings)
+        if publish is None:
+            log.warning("GITHUB_TOKEN not set: approved runs return to READY with "
+                        "\"GitHub token not configured\"")
+            publish = not_configured
     engine = make_engine()
     try:
         sweep = functools.partial(
@@ -437,7 +465,7 @@ def main(argv: list[str] | None = None) -> int:
         worker = Worker(engine, parse=parse, estimate=estimate, publish=publish,
                         stale_after_s=args.stale_after, heartbeat_s=args.heartbeat, idle_s=args.idle,
                         max_recoveries=args.max_recoveries, cleanup=sweep,
-                        cleanup_interval_s=args.cleanup_every)
+                        cleanup_interval_s=args.cleanup_every, replay=settings.replay_mode)
         worker.run_forever(threading.Event())
     except ValueError as exc:
         log.error("bad configuration: %s", exc)
