@@ -4,13 +4,16 @@
 
 Skipped without GITHUB_TOKEN (environment or .env) and INFRAPILOT_GITHUB_TEST_REPO.
 Refuses any repository but the sandbox test repository. Each run opens one new
-PR on a new branch and leaves it open for inspection; publishing twice proves
-the rerun reuses the branch, the commit and the PR.
+PR on a new branch; publishing twice proves the rerun reuses the branch, the
+commit and the PR. At the end it closes the PR and deletes the branch, unless
+KEEP_GITHUB_TEST_PR=1 (to inspect it). If the token may not do that, the test
+says so in a warning instead of failing: cleanup is not what it tests.
 """
 from __future__ import annotations
 
 import os
 import uuid
+import warnings
 
 import httpx
 import pytest
@@ -70,19 +73,46 @@ def test_publish_opens_one_pr_and_a_rerun_reuses_it(setup):
                          body=build_pr_description(pr_run))
 
     publisher = GitHubPublisher(token)
-    first = publisher(req)
-    second = publisher(req)  # as if recovery reran PUBLISHING after a crash
-    print(f"\nopened {first.url} on {first.branch}")
-    assert first == second
-
     headers = {"Authorization": f"Bearer {token.get_secret_value()}",
                "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": API_VERSION}
+    first = None
     with httpx.Client(base_url=API_URL, headers=headers, timeout=10) as gh:
-        default = gh.get(f"/repos/{repo}").json()["default_branch"]
-        cmp = gh.get(f"/repos/{repo}/compare/{default}...{first.branch}").json()
-        pr = gh.get(f"/repos/{repo}/pulls/{first.number}").json()
-    assert cmp["total_commits"] == 1, "a rerun must not add a commit"
-    changed = {f["filename"] for f in cmp["files"]}
-    assert changed == {f"{folder}/{name}" for name in files}  # nothing outside the folder
-    assert pr["state"] == "open" and pr["head"]["ref"] == first.branch and pr["base"]["ref"] == default
-    assert pr["title"] == title and "InfraPilot" in pr["body"]
+        try:
+            first = publisher(req)
+            second = publisher(req)  # as if recovery reran PUBLISHING after a crash
+            print(f"\nopened {first.url} on {first.branch}")
+            assert first == second
+
+            default = gh.get(f"/repos/{repo}").json()["default_branch"]
+            cmp = gh.get(f"/repos/{repo}/compare/{default}...{first.branch}").json()
+            pr = gh.get(f"/repos/{repo}/pulls/{first.number}").json()
+            assert cmp["total_commits"] == 1, "a rerun must not add a commit"
+            changed = {f["filename"] for f in cmp["files"]}
+            assert changed == {f"{folder}/{name}" for name in files}  # nothing outside the folder
+            assert pr["state"] == "open" and pr["head"]["ref"] == first.branch
+            assert pr["base"]["ref"] == default
+            assert pr["title"] == title and "InfraPilot" in pr["body"]
+        finally:
+            if first is not None:
+                cleanup(gh, repo, first.number, first.branch)
+
+
+def cleanup(gh: httpx.Client, repo: str, number: int, branch: str) -> None:
+    """Close the PR (Pull requests: write) and delete its branch (Contents: write)."""
+    if os.environ.get("KEEP_GITHUB_TEST_PR") == "1":
+        print(f"kept PR #{number} and branch {branch} (KEEP_GITHUB_TEST_PR=1)")
+        return
+    steps = [("close the PR", "PATCH", f"/repos/{repo}/pulls/{number}", {"state": "closed"}),
+             ("delete the branch", "DELETE", f"/repos/{repo}/git/refs/heads/{branch}", None)]
+    for what, method, path, body in steps:
+        try:
+            r = gh.request(method, path, json=body)
+        except httpx.HTTPError as exc:
+            warnings.warn(f"cleanup: could not {what}: {type(exc).__name__}", stacklevel=1)
+            continue
+        if r.is_success:
+            print(f"cleanup: {what} done ({r.status_code})")
+        else:
+            needed = r.headers.get("x-accepted-github-permissions", "unknown")
+            warnings.warn(f"cleanup: the token may not {what} ({r.status_code}; GitHub says it needs "
+                          f"{needed}); remove PR #{number} / branch {branch} by hand", stacklevel=1)
