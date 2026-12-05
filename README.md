@@ -1,297 +1,331 @@
 # InfraPilot
 
-Natural-language requirements to validated, policy-checked Terraform,
-delivered as a GitHub pull request after human approval!
+Describe the AWS infrastructure you want in plain English, and InfraPilot turns
+it into Terraform that has been validated and policy-checked, then opens a GitHub
+pull request once a person has approved it. An LLM only translates your request
+into a small typed spec (strict JSON, checked by Pydantic). Tested Jinja2
+templates write every line of Terraform. A sandbox with no network runs
+`terraform validate` and Checkov on it. A rule table repairs what it safely can by
+changing the spec, never the `.tf` files, and never a value you asked for.
+Infracost prices the result. Nothing is ever planned or applied, and the system
+holds no AWS credentials.
 
-Status: starter. See `TASKS.md` for the build order and `CLAUDE.md` for the
-rules coding agents must follow. Save the design document as
-`docs/blueprint.md`.
+> Demo video: _coming soon_ (link to be added).
 
-## Quick start
+```mermaid
+flowchart LR
+  B[Browser<br/>React run page] -->|REST + SSE| API[API<br/>FastAPI]
+  API --> DB[(PostgreSQL<br/>runs, events, files,<br/>job queue)]
+  W[Worker<br/>state machine] --> DB
+  W -->|spec JSON only| LLM[Gemini]
+  W -->|Docker socket| SB[Sandbox container<br/>terraform + checkov<br/>no network, read-only]
+  W -->|Docker socket| IC[Cost container<br/>Infracost v0.10]
+  IC --> PR[Infracost pricing API]
+  W -->|after approval| GH[GitHub REST API<br/>branch, commit, PR]
+```
+
+The API only reads and writes the database. The worker does every slow or
+external step. The two share nothing but PostgreSQL.
+Details: [docs/architecture.md](docs/architecture.md); decisions:
+[docs/adr/](docs/adr/README.md).
+
+## Quick start (Docker only)
+
+Needs Docker with Compose v2 (Docker Desktop, or Docker Engine on Linux).
 
 ```
-make install
-make test
+git clone https://github.com/adityaj1706/infrapilot.git
+cd infrapilot
+docker compose up
 ```
 
-Database (PostgreSQL 16 via docker compose; copy `.env.example` to `.env`):
+Open http://localhost:8080, create a project, click an example prompt and
+Submit. The first `up` builds five images. On an Apple Silicon Mac with an empty
+build cache, clone to a READY run took **2.5 minutes** of active time
+(see [Fresh-clone timing](#fresh-clone-timing)). Later starts take seconds.
+
+This runs in **replay mode**: the worker uses a recorded Gemini answer and a
+recorded Infracost report, and "publishing" makes a fake PR link
+(`https://replay.invalid/...`). The sandbox, the repair loop, the findings and
+the approval gate are all real. Every replayed run carries a banner. No keys are
+needed.
+
+| Service | What it is | Port (localhost only) |
+|---|---|---|
+| `db` | PostgreSQL 16 | 5432 (`DB_PORT`) |
+| `migrate` | one-shot: `alembic upgrade head`, then the demo user | n/a |
+| `api` | FastAPI; no secrets, no Docker socket | 8000 (`API_PORT`) |
+| `worker` | the pipeline; **the only service with the Docker socket and keys** | n/a |
+| `web` | the built frontend, served by nginx | 8080 |
+| `sandbox-image`, `infracost-image` | build the two tool images, print their versions, exit | n/a |
+
+- Check a running demo end to end: `make demo-smoke` (submits a replay run and
+  waits for READY; CI runs the same script in its `compose` job).
+- After pulling new code: `docker compose up --build`. Start over with an empty
+  database: `docker compose down -v`.
+- On Apple Silicon the sandbox image builds and runs as `linux/amd64` under
+  emulation. Compose sets that, so no prefix is needed.
+- On Linux, give the worker the Docker socket's group:
+  `DOCKER_GID=$(stat -c %g /var/run/docker.sock) docker compose up`.
+  (Docker Desktop's socket is owned by group 0, the default.)
+- **If your `.env` sets `GITHUB_TOKEN`**, the replay worker refuses to start,
+  so a replayed run can never publish for real. Either use real mode (below) or
+  start with `GITHUB_TOKEN= docker compose up`.
+
+### Real mode
+
+Put these in `.env` at the repo root (compose reads it). Each key goes only to
+the worker:
 
 ```
-make db        # start PostgreSQL
-make migrate   # create the schema
-make seed      # create the demo user
-make test-db   # schema tests; use a separate infrapilot_test database
+REPLAY_MODE=0
+LLM_API_KEY=...          # Gemini key from Google AI Studio (free tier)
+INFRACOST_API_KEY=...    # optional: the dashboard's "CLI v0.1 token"
+GITHUB_TOKEN=...         # optional: fine-grained, ONE throwaway repo, Contents + Pull requests
 ```
 
-## Web app (local demo)
+Then run `docker compose up -d worker` again. Without `INFRACOST_API_KEY`, runs show
+"Cost unavailable". Without `GITHUB_TOKEN`, an approved run returns to READY
+with "GitHub token not configured". `.env.example` lists every setting.
 
-Four terminals from the repo root (copy `.env.example` to `.env` first; Node 22.22+ for the frontend):
+## Development setup
+
+For working on the code: Python 3.11+, Node 22.22+ (CI uses `frontend/.nvmrc`: 26), Docker.
+Copy `.env.example` to `.env` first.
 
 ```
 make install && make db && make migrate && make seed   # once
+make sandbox infracost                                 # the two tool images
 make api                                               # 1: API on http://127.0.0.1:8000
-cd backend && .venv/bin/python -m app.runs.worker      # 2: worker (needs Docker + make sandbox, make infracost)
-make web                                               # 3: UI on http://localhost:5173
+cd backend && .venv/bin/python -m app.runs.worker      # 2: worker
+make web                                               # 3: Vite dev server on http://localhost:5173
 ```
 
-Open http://localhost:5173, create a project, click an example prompt and
-Submit. The run page shows the live timeline (SSE), the parsed spec with
-"You asked" / "Assumed" tags and its assumptions and notes, and the generated files.
+On Apple Silicon, build the sandbox with `DOCKER_DEFAULT_PLATFORM=linux/amd64 make sandbox`
+(the provider mirror in the image is `linux_amd64` only).
 
-- `VITE_API_BASE` sets the API the UI calls (default `http://127.0.0.1:8000/api`);
-  put it in `frontend/.env.local` or the environment before `make web`.
-  The API's CORS allows only `http://localhost:5173` and `http://127.0.0.1:5173`.
-- `make api-types` regenerates `frontend/src/api/schema.d.ts` from the API's
-  OpenAPI schema; CI fails if the committed file is stale.
-- Frontend checks: `cd frontend && npm run typecheck && npm run lint && npm test && npm run build`.
+| Command | What it runs |
+|---|---|
+| `make test` | unit tests (no Docker, no network) |
+| `make lint` | ruff |
+| `make test-db` | PostgreSQL tests (needs `make db`) |
+| `make test-integration` | sandbox and cost-container tests against real Docker |
+| `make test-acceptance` | worker crash/recovery and cost tests (Docker + PostgreSQL) |
+| `make test-e2e` | Playwright: replay worker, real API, sandbox and PostgreSQL |
+| `make demo-smoke` | checks a running `docker compose up` demo |
+| `make api-types` | regenerate the frontend's API types from OpenAPI (CI checks them) |
+| `make eval` | parser evals against the real Gemini API (not in CI) |
+| `make test-llm`, `make test-github` | one live Gemini call; one real PR in the sandbox repo (not in CI) |
 
-## Quick demo
+Frontend checks: `cd frontend && npm run typecheck && npm run lint && npm test && npm run build`.
 
-Render an example spec and validate it in the offline sandbox (needs Docker;
-build the image once with `make sandbox`):
+Render and validate a spec without the web app (needs `make sandbox`):
 
 ```
 cd backend
 .venv/bin/python -m app.cli generate tests/fixtures/specs/shop-data.json --out ../out/shop-data
 ```
 
-Real output:
+Exit codes and output: [docs/architecture.md](docs/architecture.md#command-line-tool).
 
-```
-Rendered 6 files: versions.tf, providers.tf, network.tf, database.tf, storage.tf, outputs.tf
-Running sandbox (timeout 120s)...
-  fmt       pass                0.1s
-  init      pass                1.1s
-  validate  pass                6.4s
-  checkov   done                5.4s
-Checkov: 37 passed, 13 failed
-warning: 13 Checkov check(s) failed; they do not fail the run yet
-Output: /home/lenovo/infrapilot/out/shop-data
-```
+## How a run works
 
-`--out` must be a new or empty directory; the CLI never overwrites or
-deletes anything. The folder gets the `.tf` files and `result.json`, the
-sandbox's raw result (every step's exit code, duration and output).
-Output files are kept on every exit code except when the spec is invalid or
-unsupported, or `--out` is refused; on 1 and 3 they are kept for inspection.
-`out/` is git-ignored.
+1. **Submit.** `POST /api/projects/{id}/runs` stores the prompt as a `QUEUED`
+   run (with an `Idempotency-Key`; one active run per project) and returns 202.
+   A prompt that contains an obvious secret is refused with 422.
+2. **Parse.** The worker claims the run (`FOR UPDATE SKIP LOCKED`) and asks
+   Gemini for an `InfraSpec`: JSON that must validate against the Pydantic
+   model, with one re-ask if it does not. If nothing in the prompt is supported,
+   the run ends `REJECTED`.
+3. **Generate.** Jinja2 templates render the spec to flat `.tf` files.
+4. **Validate.** A sandbox container runs `terraform fmt`, `init`, `validate`
+   and Checkov, and returns one JSON result.
+5. **Repair.** Each finding is classified by a rule table. A fixable one becomes
+   a spec patch that goes through `apply_patches`, then the run goes back to step
+   3. That happens at most 3 times, and it stops early on no progress or a
+   repeated spec. A patch that would change something you asked for is refused
+   and becomes your decision.
+6. **Estimate.** Infracost prices the final files. If it fails, the estimate is
+   "unavailable", which never fails the run.
+7. **Review.** The run rests in `READY`. The run page shows the timeline live
+   (Server-Sent Events), the spec with "You asked" and "Assumed" tags, the files,
+   the findings and the cost.
+8. **Approve.** Every open finding needs a written reason. Then the worker
+   commits the files and a generated README to `infra/<project>-<id>/` on a new
+   branch and opens the PR.
 
-| Exit code | Meaning |
-|---|---|
-| 0 | fmt, init and validate passed and the Checkov scan completed (failed checks are a warning) |
-| 1 | fmt, init or validate failed |
-| 2 | bad input: invalid spec, unsupported component, `--out` not new/empty |
-| 3 | sandbox problem: SandboxError, Docker unavailable, timeout, out of memory, out of writable space, or the Checkov scan did not complete |
-| 130 | interrupted with Ctrl+C |
+## Security model
 
-### Sandbox isolation
+- **The LLM never writes code.** It returns JSON that has to validate against a
+  strict schema. Every value is an enum, a bounded number or a name matching
+  `^[a-z][a-z0-9-]{1,30}$`, so no value can break out of an HCL string. Resource
+  types are fixed by the templates.
+- **Sandbox.** It runs one fixed entrypoint with fixed argv lists and no shell.
+  It has no network, uses a non-root user, drops all capabilities, sets
+  `no-new-privileges`, and has a read-only root filesystem with only sized tmpfs
+  mounts writable. Limits: 1 CPU, 256 processes, 1608 MiB of memory and a 120 s
+  timeout. Files go in as a tar on stdin, and the result comes out on stdout, so
+  no host path is ever mounted. The container gets no environment variables, no
+  secrets and no Docker socket.
+- **The Docker socket is root-equivalent on the host.** Anyone who can talk to
+  it can start a privileged container that mounts `/`. The worker needs it to
+  start the sandbox and cost containers, so in compose **only the worker** gets
+  it. The API, the web server and every sandbox container never do. The worker
+  passes Docker only fixed settings, never text from the user or the LLM. Run the
+  worker only on a machine where you would trust that access anyway.
+- **Secrets** come only from environment variables, and only the worker gets
+  them: the Gemini key, the Infracost key (passed on to the cost container,
+  which has network access), and the GitHub token (sent only to
+  `api.github.com`). They are `SecretStr` values in the code, so they never
+  appear in a repr or a traceback. Neither the API nor the browser ever sees
+  them. Use a fine-grained GitHub token limited to one throwaway repository.
+- **Approval gate.** Nothing leaves your machine for GitHub until a person
+  approves. Every open finding that isn't an accepted baseline needs its own
+  written reason, whatever its severity. The reasons are stored with the run
+  and listed in the PR description.
+- **Prompts go to Google** in real mode. On the free tier they may be used to
+  improve Google's products, so never put secrets or confidential details in a
+  prompt. The secret check on submit is a narrow safety net, not a scanner.
 
-Every sandbox container (`app/sandbox/runner.py`, `CONTAINER_KWARGS`) runs the
-image's fixed entrypoint with: no network, user 10001, all capabilities dropped,
-`no-new-privileges`, 1 CPU, 256 pids, a 120 s timeout, no environment from the
-host, no mounts from the host, labels `infrapilot.sandbox=1` and
-`infrapilot.run_id`, and it is always removed.
+## What "validated" means (and does not)
 
-- **Read-only root filesystem.** The only writable places are tmpfs mounts
-  (in-memory filesystems) with explicit sizes, all `noexec,nosuid,nodev`:
-  `/work` 32 MiB, `/tmp` 32 MiB, `/dev/shm` 8 MiB. Measured on the largest
-  fixture: `/work` holds ~30 KB (inputs, the `.terraform` symlink tree, the lock
-  file), `/tmp` ~250 KB (Checkov's grammar cache), `/dev/shm` nothing. HOME is
-  not writable and nothing needs it. A full area stops the run with
-  `sandbox_disk_full` ("the sandbox ran out of writable space"), not a crash.
-- **Largest file**: 16 MiB (`RLIMIT_FSIZE`), below the tmpfs sizes, so one
-  runaway file stops with EFBIG before it fills an area.
-- **Transfer.** Docker's archive API cannot write into a read-only container
-  (it refuses with "container rootfs is marked read-only", even into a tmpfs)
-  and cannot see tmpfs contents. So the `.tf` files go in as a tar on the
-  container's stdin and the result comes back as JSON on its stdout, with logs
-  on stderr, over one Docker attach socket. No host path is involved.
-- **Memory: 1608 MiB** = a 1.5 GiB process budget + every tmpfs at full size.
-  The lowest limit at which a full run passes (`terraform validate` is the
-  peak): 512 MiB on amd64 (Task 3) and 768 MiB under Rosetta emulation on
-  Apple Silicon (OOM-killed at 704 MiB). 1.5 GiB is 2x the emulated floor.
-  tmpfs pages are charged to the container's memory limit and cannot be
-  reclaimed (there is no swap): 400 MiB written into a tmpfs under a 256 MiB
-  limit got the container OOM-killed. So the limit must cover every tmpfs
-  size, or filling one would be an OOM kill instead of a clean "disk full".
+The output is **statically validated and policy-checked, not deployed**.
+InfraPilot never runs `terraform plan` or `apply`, and it holds no AWS
+credentials.
 
-**Orphaned containers.** A container whose worker was killed stays behind. The
-worker removes them on start and every 5 minutes (`--cleanup-every`,
-`app/runs/cleanup.py`), only when the database says nobody can be using them:
-the run is READY or terminal, or active with a heartbeat older than the stale
-threshold (its worker is dead), or not in this database and the container is
-older than 1 hour (`--orphan-max-age`). Containers without a `run_id` label
-(the CLI's) are never touched. If Docker is down, the worker logs a warning and
-carries on.
+- **What it checks:** HCL syntax, formatting, the AWS provider's schema
+  (argument names and types, through `terraform validate` with a pinned
+  provider), and Checkov's security policies.
+- **What it cannot check:** whether AWS accepts the configuration at apply time.
+  That includes invalid combinations of settings, account quotas, name
+  collisions (S3 bucket names are global), IAM errors and region availability.
+  It also can't check behaviour that only shows up on a real apply or destroy,
+  such as the final snapshot name or whether the database username is allowed.
+- **The cost estimate** uses Infracost's list prices and leaves out usage-based
+  charges (S3 storage, data transfer) unless you supply usage figures.
 
-## From a prompt (LLM parser)
+## Supported infrastructure
 
-The worker's PARSING step turns the prompt into an `InfraSpec` with Gemini
-(`gemini-3.6-flash` by default, set with `LLM_MODEL`). Put a free key from
-Google AI Studio in `.env` as `LLM_API_KEY`. With `LLM_PROVIDER=gemini` and no
-key, the worker refuses to start. `LLM_PROVIDER=fake` needs no key and parses
-every prompt to a fixed demo spec; `LLM_FAKE_SPEC=<path to a spec JSON>` (fake only)
-replaces it, e.g. `tests/fixtures/demo/repair-demo.json` to show a repair and a user
-decision. The `parsed` event names the model that answered (`fake` for the fake
-provider, with `(fallback)` when the fallback answered). A whole parse gets one time budget (`LLM_DEADLINE_S`,
-default 60 s), and `LLM_FALLBACK_MODEL` (optional) is tried once if the main
-model keeps failing.
+- the network (always): a VPC with 2 public and 2 private subnets, and optionally
+  one NAT gateway
+- up to 2 ECS Fargate services, each behind its own Application Load Balancer
+  with CPU autoscaling
+- one PostgreSQL RDS database
+- up to 3 S3 buckets
 
-```
-make db migrate seed
-cd backend && .venv/bin/python -m app.runs.worker &
-.venv/bin/python -m app.runs.enqueue --prompt "a private bucket called release-artifacts and a Postgres database"
-```
+`grants` give a service read or read-write access to a bucket. Anything else
+(other clouds, caches, queues, Kubernetes, ...) is listed as unsupported. If
+nothing in the prompt is supported, the run ends `REJECTED` with the reasons.
 
-- Supported today: up to 2 ECS Fargate services (each behind its own
-  Application Load Balancer, with CPU autoscaling), one PostgreSQL database and
-  up to 3 S3 buckets, plus the network. A service needs the NAT gateway, and
-  `grants` give it read or read-write access to a bucket. The container image
-  and an optional ACM certificate are Terraform variables you set at apply
-  time: without a certificate the load balancer serves HTTP only; with one it
-  adds HTTPS and port 80 redirects to it. Tasks may send only HTTPS (443) out,
-  plus PostgreSQL to their own database; an app that calls other ports needs
-  its own egress rule. For a public service in `prod`, a missing WAF and
-  missing load balancer access logs are shown as decisions for you, not as
-  accepted defaults.
-- Known limits of the service template: an internal load balancer accepts
-  traffic from the whole VPC (the spec has no "who calls whom"), and each
-  service gets its own ECS cluster.
-- Anything else (other clouds, caches, queues, Kubernetes, ...) is listed as
-  unsupported. If nothing in the prompt is supported, the run ends REJECTED
-  with the reasons.
-- `make eval` scores the parser on 12 prompts with the real API (results in
-  `backend/evals/README.md`). `make test-llm` runs one live test. Neither
-  runs in CI, and `make test` needs no key.
+## Eval results
 
-**Privacy:** on the free Gemini tier, Google may use requests to improve its
-products. Prompts are sent to Google as written, so never put secrets,
-credentials or confidential details in a prompt. As a safety net, the API and `enqueue` refuse a prompt
-that contains an obvious secret (an AWS access key ID, a private key block, a
-GitHub token, or `password=`/`secret:` followed by a value), with 422
-`possible_secret`. The worker checks again before calling the LLM, and ends
-such a run REJECTED (`possible_secret`). The check is deliberately narrow: it
-is not a scanner.
+`make eval` scores the parser on 12 prompts against the live Gemini API. Every
+check is an exact match: outcome, component counts, field values by JSON pointer
+and the `explicit` pointers. The prompts never repeat the system prompt's
+examples, and the prompt was not tuned toward them. Full method and every run:
+[backend/evals/README.md](backend/evals/README.md).
 
-**Known limitation: the model can replace a value you stated with a secure
-default.** If you ask for encryption off, versioning off or 0 days of backups,
-the LLM may silently write the default instead. Measured on the eval's 6
-stated insecure values per run:
-- `gemini-3.5-flash-lite` replaced 3 of 6 in each of 3 runs (50%).
-- `gemini-3.6-flash`, now the default, replaced 0 of 6 in its one run.
+| Run (2026-12-01) | Model | Score | Stated insecure values the model replaced |
+|---|---|---|---|
+| 1–3 | `gemini-3.5-flash-lite` | 103–105 / 112 (92–94%) | 3 of 6 in each run |
+| 4 | `gemini-3.6-flash` (now the default) | 112 / 112 (100%), 12 of 12 cases | 0 of 6 |
 
-One run doesn't prove the rate is zero, so check the parsed spec before
-approving. The run page's Spec tab tags every field "You asked" (its JSON
-pointer, or a parent's, is in the model's `explicit` list) or "Assumed". A
-stated value the model dropped from `explicit` shows up as Assumed. The tag
-cannot catch a value the model changed while still listing its pointer, so
-read the values, not only the tags. "Re-run with changes" (a corrected child
-run, blueprint sections 11 and 8) is not built yet.
-Details are in `backend/evals/README.md`.
+That's one run of the default model. It shows the model *can* keep every stated
+value, not that it always will. Check the parsed spec before you approve.
 
-**`encryption: false` does not make an unencrypted bucket.** Since January
-2023, S3 encrypts every new object with S3-managed keys (SSE-S3), and that
-cannot be switched off. `encryption: false` only leaves out the explicit
-`aws_s3_bucket_server_side_encryption_configuration` resource. The parser
-adds this to the spec's assumptions whenever a bucket has `encryption: false`
-("S3 encrypts all new objects by default (SSE-S3); this only omits the
-explicit configuration."), and the Spec tab shows it under "Assumptions and
-notes". For the same reason Checkov's CKV_AWS_19 never fails on these
-templates, so no repair turns encryption on.
+Real mode also showed the other side of strict validation. On 2026-12-06, one
+compose run failed in PARSING because the model wrote a malformed `explicit`
+pointer twice in a row, and the retry reached READY. The parser rejects the
+output instead of guessing.
 
-**Automatic repair rules are tested against real Checkov.** The repair loop
-fixes seven checks (versioning off, four public-access checks, backups off,
-deletion protection off). `make test-integration` renders, for each one, a
-spec with the problem present and asserts that the sandbox's Checkov reports
-it, and that it stops reporting it once the field is fixed
-(`tests/integration/test_rule_liveness_docker.py`). Five former rules could
-never fire on these templates and are retired, each with its reason, in
-`RETIRED` in `backend/app/findings/rules.py`. The same test fails if one of
-them starts firing again.
+## Known limitations
 
-## Cost estimate (Infracost)
-
-ESTIMATING prices the final attempt's files with the Infracost CLI and the
-run page's Cost tab shows the monthly total and a per-resource table, labelled
-"Infracost estimate, list prices, excludes usage-based charges".
-
-**Uses the v0.10 CLI with a CLI v0.1 token; the v2 CLI's non-interactive auth
-is a possible future migration.** Put the dashboard's "CLI v0.1 token" in
-`.env` as `INFRACOST_API_KEY` and build the image once with `make infracost`.
-(The v2 CLI accepted only a browser login in our tests and downloads plugins
-at runtime.)
-
-- **Image** (`infracost/Dockerfile`, `infrapilot-infracost:dev`): the
-  v0.10.54 release binary, checked against a pinned SHA-256 and the release's
-  `.sha256`, on distroless static (no shell), user `nonroot`. The release ships
-  linux amd64 and arm64 binaries, so the image builds natively on both (no
-  emulation on Apple Silicon, unlike the sandbox).
-- **Container**: outbound network (it calls `pricing.api.infracost.io`),
-  1 CPU, 256 MiB, 128 pids, no capabilities, 60 s timeout, always removed,
-  labelled `infrapilot.infracost=1` and `infrapilot.run_id`. Its only
-  environment variable from the worker is `INFRACOST_API_KEY`: no AWS, LLM or
-  GitHub keys. Files go in and the JSON report comes out through the Docker
-  archive API. **Security-boundary gap: its root filesystem is writable.**
-  This is the one container with outbound network access and a secret (the
-  Infracost key), and it is not read-only: a compromised CLI could write
-  anywhere in its filesystem (one file is capped at 10 MB, total disk use is
-  not). Why it is deferred: the sandbox's read-only root needs something in the
-  container to unpack the tar from stdin into a tmpfs; this image is
-  distroless, with no shell or Python, only the `infracost` binary as the
-  entrypoint, and the archive API cannot write into a read-only container.
-  Closing it means adding a pinned helper binary to the image. It runs no
-  provider plugins, only the pinned, hash-checked CLI. The key is never logged or stored, but it is in the
-  container's configuration, so anyone who can run `docker inspect` on the
-  host can read it. **Run the worker only on a host where Docker access is
-  trusted** (it is root-equivalent anyway, blueprint section 7).
-- **Data sent**: price queries (`POST /graphql`: resource types and the
-  attributes that set a price, such as region, instance class and storage size),
-  plus one usage event per run, described below. Update checks, Infracost Cloud
-  upload and `.env` loading are off (`INFRACOST_SKIP_UPDATE_CHECK`,
-  `INFRACOST_ENABLE_CLOUD=false`, `INFRACOST_DISABLE_ENVFILE`). A debug-level
-  run contacted only `pricing.api.infracost.io` (two `/graphql` calls, one `/event`).
-- **The usage event cannot be disabled in v0.10.54.** After every run the CLI
-  sends `POST https://pricing.api.infracost.io/event` with
-  `{"event": "infracost-run", "env": {...}}` and the usual headers (`X-Api-Key`,
-  a `User-Agent` with the CLI version, a random per-process trace id). The only
-  off switch is the CLI's internal test mode (`INFRACOST_ENV=test`), which also
-  changes other behaviour, so we do not use it. From the v0.10.54 source
-  (`cmd/infracost/run.go` `buildRunEnv`, `internal/config/run_context.go`,
-  `internal/apiclient/pricing.go` `AddEvent`), `env` holds:
-  - CLI and platform: `version`, `fullVersion`, `os`, `isTest`, `isDev`,
-    `ciPlatform`, `ciScript`, `cliPlatform` and CI threshold settings (empty here);
-  - the command: `command`, `flags` (flag names only), `outputFormat`,
-    `dashboardEnabled`, `cloudEnabled`, `isDefaultPricingAPIEndpoint`, `parallelism`;
-  - the run: `runId`, `runSeconds`, `currency`, `projectCount`, `projectTypes`,
-    `project_type`, `tfProjectRunTimeMs`, `usingCache`, `cacheErrors`;
-  - counts by resource type: `supportedResourceCounts`, `unsupportedResourceCounts`,
-    `noPriceResourceCounts`, totals, estimated/unestimated usage counts, and
-    `pricesNotFoundList` (`resource_type.component` keys without a price) when
-    there are any;
-  - `installId`: a random UUID kept in the CLI's state file. Each cost container
-    starts empty, so every run sends a new one.
-
-  It does not contain file contents, resource names, tags, the spec or the
-  prompt. It is tied to your account by the API key header, like every call.
-- **Never blocks a run.** No key, a timeout, a CLI error or a missing image
-  records "Cost unavailable" with the reason, and the run still reaches READY.
-- **Cache**: an estimate is reused for 24 hours by any run whose files are
-  byte-identical and priced by the same CLI version.
-- Variables without defaults (container image) stay unset: v0.10 ignores
-  them and no price depends on them.
+- **The model can quietly replace a value you stated** (encryption off, 0 backup
+  days) with a secure default. The "You asked" tag can't catch a value the model
+  changed while still listing its pointer, so read the values.
+- **The cost container's root filesystem is writable.** It is the one container
+  with network access and a secret. The image is distroless, so nothing inside it
+  can unpack a tar from stdin. Closing the gap needs a pinned helper binary.
+- **Cancel during the sandbox waits for it to finish** (up to about 20 s under
+  emulation). The container is not killed straight away.
+- **One user.** Every request acts as a seeded demo user, and there is no login.
+  The API listens on localhost only.
+- **No LLM repair.** A finding with no rule (`llm_fix`) stays open and needs a
+  written acceptance. "Re-run with changes" isn't built.
+- An internal load balancer accepts traffic from the whole VPC, and each service
+  gets its own ECS cluster.
+- **Containers share the host kernel.** Docker isn't a strong boundary against a
+  kernel exploit. That's fine for single-user local use, but not for a
+  multi-tenant service. Rootless Docker or gVisor would be the next step.
+- **No general log redaction.** Secrets never reach a log as long as they stay
+  `SecretStr`, and Infracost error text has the key redacted, but there is no
+  filter that catches token-shaped strings anywhere.
+- **Infracost v0.10 sends one usage event per run, and it can't be turned
+  off.** It contains resource counts, never file contents or names. Full list:
+  [docs/architecture.md](docs/architecture.md#8-cost-container-infracost).
+- **The backend image installs dependency ranges from `pyproject.toml`, not a
+  lock file**, the same way CI does. Checkov in the sandbox *is* locked with
+  hashes.
 
 ## Upgrade notes
 
-- **Docker SDK (`docker` for Python) is pinned to `>=7.2,<8`** (tested with
-  7.2.0). The sandbox's stdin/stdout transfer relies on how the SDK exposes
-  the attach socket (`SocketIO._sock`) and on its close behaviour (the HTTP
-  response must be closed before the socket). Before allowing a new major
-  version, re-run `make test-integration` and `make test-acceptance`.
+- **Docker SDK for Python is pinned to `>=7.2,<8`.** The sandbox's stdin/stdout
+  transfer depends on the SDK's attach socket (`SocketIO._sock`) and on how it
+  closes. Before moving to a new major version, re-run `make test-integration`
+  and `make test-acceptance`.
+- **`opentelemetry-api<1.46`**: FastAPI 0.165 passes positional arguments that
+  1.46 made keyword-only, which breaks every error response. Lift the cap once
+  FastAPI is fixed.
+- **Infracost stays on the v0.10 CLI with a "CLI v0.1 token".** In our tests the
+  v2 CLI accepted only a browser login and downloaded plugins at run time.
+  Migrating is possible later.
+- **Terraform 1.17.2 and AWS provider 6.74.0** are pinned in `sandbox/Dockerfile`.
+  The provider version must match `backend/app/terraform/versions.py`, and a
+  unit test checks that. Re-lock Checkov with `make lock-sandbox`.
+- **Base images are pinned by digest** (`python:3.12-slim`, `node:26-alpine`,
+  `nginx-unprivileged:1.29-alpine`). To update one, run
+  `docker buildx imagetools inspect <image>:<tag>`, then paste the new digest.
+- **The GitHub REST API version is `2026-03-10`**
+  (`backend/app/integrations/github.py`).
 
-## What this does not do
+## Fresh-clone timing
 
-It never runs `terraform plan` or `apply` and holds no AWS credentials.
-Output is statically validated, not proven deployable.
-Behaviour that only a real apply shows is not verified, for example the
-final snapshot name used on destroy, or whether AWS accepts the database
-username and storage settings.
+Measured on 2026-12-06 on an Apple Silicon Mac (Docker Desktop, engine 29.10).
+The steps were: clone the repo into an empty folder, run `docker compose up -d`,
+then in the browser create a project, submit the replay example and wait for
+the run page to show Ready. The build used a new, empty buildx builder, so no
+build cache was used and every base image was pulled. `postgres:16` was already
+on disk.
+
+| Phase | Time |
+|---|---|
+| `git clone` | 2 s |
+| `docker compose up -d`: 5 images built in parallel (3.9 GB; the amd64 sandbox under emulation is the longest), then migrate, API healthy, web started | 2 min 0 s |
+| Browser: page load, create a project, submit | 1 s |
+| Run: QUEUED to READY (the sandbox runs under emulation) | 27 s |
+| **Total, active time** | **2 min 30 s** (target: under 10 min) |
+
+Wall-clock time from clone to READY was 3 min 21 s, including 47 s of waiting
+between the scripted steps. Host ports were moved (`DB_PORT=5433`,
+`API_PORT=8002`) because a development stack already held 5432 and 8000. The
+folder was named `infrapilot-fresh` so that compose kept it apart from that
+stack. The browser part was driven by Playwright's Chromium. In CI (amd64, no
+emulation) the `compose` job runs the same flow in about 2.5 minutes, and the
+run itself reaches READY in 8 s.
+
+## Repository layout
+
+```
+backend/app/api/           HTTP routes, schemas, SSE
+backend/app/runs/          state machine, worker loop, steps, approval, cleanup
+backend/app/spec/          InfraSpec, LLM parser, patches (the repair guard)
+backend/app/terraform/     renderer + Jinja2 templates
+backend/app/sandbox/       Docker runner, result parsing
+backend/app/findings/      normalisers, rule table, repair planner
+backend/app/integrations/  Gemini, GitHub, Infracost, replay recordings
+backend/evals/             parser evals (make eval)
+sandbox/                   the terraform + checkov image
+infracost/                 the cost image
+frontend/                  React + Vite + TypeScript run page; Playwright in e2e/
+docs/                      blueprint, architecture, ADRs
+```
