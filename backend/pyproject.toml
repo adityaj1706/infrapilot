@@ -18,10 +18,12 @@ dependencies = [
   # Plain uvicorn (h11): the [standard] extras (uvloop, httptools, watchfiles) are not needed locally.
   "uvicorn>=0.55",
   "google-genai>=3.6,<4",  # official Gemini SDK (google-generativeai is deprecated)
+  # GitHub publisher. Plain httpx, not httpx2: respx (the test mock) supports only httpx.
+  "httpx>=0.28,<1",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.5", "httpx2>=2.17"]  # TestClient; starlette 1.10 deprecates plain httpx
+dev = ["pytest>=8", "ruff>=0.5", "httpx2>=2.17", "respx>=0.23"]  # httpx2: TestClient (starlette 1.10 deprecates plain httpx); respx: GitHub mocks
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
@@ -29,11 +31,12 @@ testpaths = ["tests"]
 # Docker tests run only via `make test-integration` (which passes -m docker);
 # database tests only via `make test-db` (which passes -m db); live LLM tests
 # only via `make test-llm` (which passes -m llm).
-addopts = "-m 'not docker and not db and not llm'"
+addopts = "-m 'not docker and not db and not llm and not github'"
 markers = [
   "docker: needs a Docker daemon and the sandbox image (make sandbox)",
   "db: needs PostgreSQL (make db); creates and drops the infrapilot_test database",
   "llm: calls the real LLM API (needs LLM_API_KEY; skipped without it)",
+  "github: opens a real PR (needs GITHUB_TOKEN and INFRAPILOT_GITHUB_TEST_REPO; skipped without them)",
 ]
 
 [tool.ruff]
@@ -53,3 +56,4 @@ include = ["app*"]
 
 [tool.setuptools.package-data]
 "app.terraform" = ["templates/*.j2"]
+"app.runs" = ["templates/*.j2"]
