@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from app.findings.models import Finding
 from app.findings.report import AppliedPatch, FixedFinding, GoneFinding
 from app.integrations.infracost import CostEstimate, CostUnavailable
+from app.runs.approval import MAX_ACCEPTANCES, MAX_REASON_CHARS, Approval
 from app.runs.states import RunStatus
 
 MAX_PROMPT_CHARS = 4000
@@ -112,6 +113,7 @@ class RunOut(BaseModel):
     cost_source: str | None
     error: dict[str, Any] | None
     cancel_requested: bool
+    accepted_findings: Approval | None  # set at approval; null if never approved
     pr: None = None  # filled by the publishing task
     created_at: datetime
     updated_at: datetime
@@ -144,12 +146,36 @@ class CancelResult(BaseModel):
     cancel_requested: bool
 
 
+class AcceptanceIn(_Body):
+    check_id: str = Field(min_length=1, max_length=200)
+    resource: str = Field(max_length=500)
+    # Blank is allowed here on purpose: a blank reason means "not accepted", and the
+    # endpoint answers 409 naming that finding, like a missing one. Too long is a
+    # malformed request in any state, so 422.
+    reason: str = Field(max_length=MAX_REASON_CHARS)
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def _trim(cls, v: object) -> object:
+        # Before the length check, so surrounding spaces never count toward the limit.
+        return v.strip() if isinstance(v, str) else v
+
+
+class ApproveRequest(_Body):
+    accepted_findings: list[AcceptanceIn] = Field(default_factory=list, max_length=MAX_ACCEPTANCES)
+
+
+class ApproveResult(BaseModel):
+    status: RunStatus
+
+
 class RunEventOut(BaseModel):
     """One SSE `data:` line of GET /runs/{id}/events. Not used to serialise the
     stream; it documents the shape in the OpenAPI schema for the frontend types."""
 
     id: int
-    # "created", "status", "parsed", "repair", "repair_stopped", "cost", "cancel_requested", "recovered"
+    # "created", "status", "parsed", "repair", "repair_stopped", "cost", "cancel_requested", "recovered",
+    # "approved", "publish_unavailable"
     type: str
     payload: dict[str, Any]
     created_at: datetime

@@ -94,6 +94,8 @@ class Run(Base):
     cost: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     cost_source: Mapped[str | None] = mapped_column(Text)
     error: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    # Set at approval: {attempt, findings: [{check_id, resource, reason, ...}]} (app.runs.approval).
+    accepted_findings: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     idempotency_key: Mapped[str | None] = mapped_column(Text)
     cancel_requested: Mapped[bool] = mapped_column(server_default=text("false"))
     locked_by: Mapped[str | None] = mapped_column(Text)

@@ -96,6 +96,13 @@ export function formatEvent(event: RunEvent, spec?: Record<string, unknown> | nu
     }
     case "cancel_requested":
       return { title: "Cancel requested", detail: `while ${statusLabel(str(p, "status"))}`, tone: "muted" };
+    case "approved": {
+      const n = num(p, "accepted");
+      return { title: "Approved for a pull request",
+               detail: n === 0 ? "no open findings" : `${plural(n, "finding")} accepted with a reason`, tone: "ok" };
+    }
+    case "publish_unavailable":
+      return { title: "Pull request not created", detail: str(p, "message"), tone: "muted" };
     case "recovered":
       return {
         title: "Recovered after a worker stopped",

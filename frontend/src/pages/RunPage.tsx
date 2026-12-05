@@ -1,16 +1,19 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { useParams } from "react-router";
+import { Link, useParams } from "react-router";
 import { type RunOut, api } from "../api/client";
 import { AttemptSelect } from "../components/AttemptSelect";
 import { CostView } from "../components/CostView";
 import { FailurePanel } from "../components/FailurePanel";
 import { FilesView } from "../components/FilesView";
-import { FindingsView } from "../components/FindingsView";
+import { FindingsView, type Review } from "../components/FindingsView";
 import { SpecView } from "../components/SpecView";
 import { StatusBadge } from "../components/StatusBadge";
 import { Timeline } from "../components/Timeline";
-import { groupFindings, tabLabel } from "../lib/findingGroups";
+import {
+  type Reasons, approvalState, blockersOf, effectiveReasons, explainApproveError, toAcceptances,
+} from "../lib/approval";
+import { type FindingGroups, groupFindings, tabLabel } from "../lib/findingGroups";
 import { formatElapsed, isCancelable, isSettled } from "../lib/status";
 import { useRunEvents } from "../lib/useRunEvents";
 
@@ -51,6 +54,54 @@ function CancelButton({ run }: { run: RunOut }) {
   );
 }
 
+/** Footer: "Create pull request", enabled only in READY with a reason for every blocker. */
+function ApproveBar({ run, groups, reasons, onApproved }: {
+  run: RunOut; groups: FindingGroups | undefined; reasons: Reasons; onApproved: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const blockers = groups ? blockersOf(groups) : [];
+  const approve = useMutation({
+    mutationFn: () => api.approveRun(run.id, toAcceptances(blockers, reasons)),
+    onSuccess: onApproved,
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ["run", run.id] }),
+  });
+  if (run.status !== "READY" && run.status !== "PUBLISHING") return null;
+  const state = approvalState(run.status, blockers, reasons);
+  const problem = approve.error ? explainApproveError(approve.error) : null;
+  const unavailable = run.status === "READY" && run.error?.class === "publish_unavailable";
+  return (
+    <footer className="sticky bottom-0 space-y-2 rounded border border-slate-300 bg-white p-3 shadow">
+      {unavailable && (
+        <p className="rounded bg-amber-50 p-2 text-sm text-amber-900">
+          The pull request was not created: {String(run.error?.message ?? "publishing failed")}. Your reasons are kept.
+        </p>
+      )}
+      {problem && (
+        <div className="rounded bg-red-50 p-2 text-sm text-red-900" role="alert">
+          <p>{problem.message}</p>
+          {problem.items.length > 0 && <ul className="mt-1 list-disc pl-5">{problem.items.map((i) => <li key={i}>{i}</li>)}</ul>}
+          {problem.activeRunId && (
+            <p className="mt-1"><Link className="underline" to={`/runs/${problem.activeRunId}`}>Open the active run</Link></p>
+          )}
+        </div>
+      )}
+      <div className="flex flex-wrap items-center gap-3">
+        <button type="button" onClick={() => approve.mutate()}
+          disabled={!groups || !state.canApprove || approve.isPending}
+          className="rounded bg-slate-900 px-4 py-2 text-sm font-medium text-white disabled:opacity-40">
+          {run.status === "PUBLISHING" ? "Creating pull request…" : "Create pull request"}
+        </button>
+        <span className="text-sm text-slate-600">
+          {run.status === "PUBLISHING" ? "Publishing; this page updates by itself."
+            : !groups ? "Loading findings…"
+            : state.total === 0 ? "No open findings: ready to publish."
+            : `${state.ready} of ${state.total} open finding${state.total === 1 ? "" : "s"} have a reason.`}
+        </span>
+      </div>
+    </footer>
+  );
+}
+
 function RunView({ runId }: { runId: string }) {
   const [tab, setTab] = useState<"spec" | "files" | "findings" | "cost">("spec");
   const [picked, setPicked] = useState<number | null>(null); // null: follow the latest attempt
@@ -69,6 +120,13 @@ function RunView({ runId }: { runId: string }) {
     queryFn: () => api.getFindings(runId, attempt),
     enabled: attempt !== undefined,
   });
+  // The gate is always the latest attempt, whichever one the tabs show (same cache when not picked).
+  const latestFindings = useQuery({
+    queryKey: ["findings", runId, latest],
+    queryFn: () => api.getFindings(runId, latest),
+    enabled: latest !== undefined,
+  });
+  const [typed, setTyped] = useState<Reasons>({});
 
   if (run.isPending) return <p className="text-sm text-slate-500">Loading run…</p>;
   if (run.error) return <p className="text-sm text-red-700">{run.error.message}</p>;
@@ -76,6 +134,13 @@ function RunView({ runId }: { runId: string }) {
   // Only the settled run's last attempt is final: earlier auto_fix findings were sent to repair.
   const final = isSettled(r.status) && findings.data?.attempt === latest;
   const groups = findings.data ? groupFindings(findings.data, final) : undefined;
+  const reviewGroups = r.status === "READY" || r.status === "PUBLISHING"
+    ? (latestFindings.data && latestFindings.data.attempt === latest ? groupFindings(latestFindings.data, true) : undefined)
+    : undefined;
+  const reasons = effectiveReasons(typed, r.accepted_findings, latest);
+  const review: Review | null = r.status === "READY" && final
+    ? { reasons, setReason: (key, text) => setTyped((prev) => ({ ...prev, [key]: text })) }
+    : null;
   const label = { spec: "Spec", files: `Files${files.data?.files.length ? ` (${files.data.files.length})` : ""}`,
                   findings: tabLabel(groups), cost: "Cost" };
 
@@ -126,11 +191,13 @@ function RunView({ runId }: { runId: string }) {
               {tab === "findings" && (
                 findings.error ? <p className="text-sm text-red-700">{findings.error.message}</p>
                   : !findings.data || !groups ? <p className="text-sm text-slate-500">No findings yet: they appear after VALIDATING.</p>
-                  : <FindingsView groups={groups} validated={findings.data.validated} spec={r.spec} final={final} />
+                  : <FindingsView groups={groups} validated={findings.data.validated} spec={r.spec} final={final} review={review} />
               )}
               {tab === "cost" && <CostView run={r} />}
             </div>
           </div>
+          {/* The SSE stream ended at READY: open a new one to follow PUBLISHING. */}
+          <ApproveBar run={r} groups={reviewGroups} reasons={reasons} onApproved={retry} />
         </main>
       </div>
     </div>

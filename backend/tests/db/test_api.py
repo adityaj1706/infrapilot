@@ -104,17 +104,17 @@ def assert_error(resp, status, code):
     return body["error"]
 
 
-def wait_for_lock_waiter(engine, timeout=5.0):
-    """Block until some session in this database is waiting on a row/index lock."""
+def wait_for_lock_waiter(engine, timeout=5.0, at_least=1):
+    """Block until `at_least` sessions in this database are waiting on a row/index lock."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         with engine.connect() as conn:
             n = conn.scalar(text("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"
                                  " AND wait_event_type = 'Lock'"))
-        if n:
+        if n >= at_least:
             return
         time.sleep(0.02)
-    raise AssertionError("no session started waiting on a lock")
+    raise AssertionError(f"fewer than {at_least} sessions started waiting on a lock")
 
 
 def parse_sse(raw: str) -> list[dict]:
@@ -753,3 +753,190 @@ def test_prompt_with_a_secret_is_refused_before_it_is_stored(client, committed_e
         assert conn.scalar(select(func.count()).select_from(runs)) == 0
     # A normal prompt that mentions passwords is accepted.
     assert submit(client, pid, prompt="a postgres db with a strict password policy").status_code == 202
+
+
+# --- approve (Task 16) ----------------------------------------------------------------
+
+
+def blocker(check_id, cls, severity="medium", resource="aws_s3_bucket.a"):
+    return {"tool": "checkov", "check_id": check_id, "severity": severity, "resource": resource,
+            "file": "storage.tf", "message": f"msg {check_id}", "finding_class": cls}
+
+
+BASELINE_F = blocker("CKV_BASE", "accepted_baseline", "high")
+
+
+def ready_run(client, engine, findings, project_id=None) -> str:
+    """A READY run whose latest attempt (2) has `findings`; attempt 1 has others."""
+    run_id = submit(client, project_id or new_project(client)).json()["run_id"]
+    with engine.begin() as conn:
+        conn.execute(insert(attempts).values(run_id=run_id, attempt_no=1, spec={}, spec_hash="a",
+                                             findings=[blocker("CKV_OLD", "needs_user")]))
+        conn.execute(insert(attempts).values(run_id=run_id, attempt_no=2, spec={}, spec_hash="b",
+                                             findings=findings))
+    set_run(engine, run_id, status="READY", attempt_count=2)
+    return run_id
+
+
+def approve(client, run_id, *acceptances):
+    body = {"accepted_findings": [{"check_id": c, "resource": r, "reason": why} for c, r, why in acceptances]}
+    return client.post(f"/api/runs/{run_id}/approve", json=body)
+
+
+def snapshot(engine, run_id):
+    row = run_row(engine, run_id)
+    return row.status, row.accepted_findings, row.error, event_types(engine, run_id)
+
+
+def ref(check_id, resource="aws_s3_bucket.a"):
+    return {"check_id": check_id, "resource": resource}
+
+
+@pytest.mark.parametrize("status", ["QUEUED", "VALIDATING", "PUBLISHING", "PUBLISHED", "FAILED", "CANCELED"])
+def test_approve_is_409_unless_ready(client, committed_engine, status):
+    run_id = ready_run(client, committed_engine, [BASELINE_F])
+    set_run(committed_engine, run_id, status=status)
+    before = snapshot(committed_engine, run_id)
+    err = assert_error(approve(client, run_id), 409, "not_ready")
+    assert err["details"] == {"status": status}
+    assert snapshot(committed_engine, run_id) == before
+
+
+@pytest.mark.parametrize("finding", [
+    blocker("CKV_LOW", "needs_user", "low"),
+    blocker("CKV_AWS_21", "auto_fix"),  # left open when repair stopped
+    blocker("CKV_NEW", "llm_fix", "high"),
+], ids=["low-needs_user", "open-auto_fix", "llm_fix"])
+def test_each_unaccepted_blocker_blocks_and_accepting_it_passes(client, committed_engine, finding):
+    run_id = ready_run(client, committed_engine, [finding, BASELINE_F])
+    before = snapshot(committed_engine, run_id)
+    err = assert_error(approve(client, run_id), 409, "approval_incomplete")
+    assert err["details"] == {"missing": [ref(finding["check_id"])], "blank": [], "duplicate": [],
+                              "unmatched": []}
+    assert snapshot(committed_engine, run_id) == before
+    # the same run, accepted: passes (baseline needs no acceptance; attempt 1's CKV_OLD is ignored)
+    r = approve(client, run_id, (finding["check_id"], "aws_s3_bucket.a", "we accept it"))
+    assert r.status_code == 202 and r.json() == {"status": "PUBLISHING"}
+
+
+def test_blank_reason_is_409_naming_the_finding(client, committed_engine):
+    run_id = ready_run(client, committed_engine, [blocker("A", "needs_user"), blocker("B", "llm_fix")])
+    r = approve(client, run_id, ("A", "aws_s3_bucket.a", "   "), ("B", "aws_s3_bucket.a", "ok"))
+    err = assert_error(r, 409, "approval_incomplete")
+    assert err["details"]["blank"] == [ref("A")] and err["details"]["missing"] == []
+    assert run_row(committed_engine, run_id).status == "READY"
+
+
+def test_acceptance_that_matches_nothing_is_rejected(client, committed_engine):
+    run_id = ready_run(client, committed_engine, [blocker("A", "needs_user"), BASELINE_F])
+    err = assert_error(approve(client, run_id, ("A", "aws_s3_bucket.a", "ok"),
+                               ("CKV_OLD", "aws_s3_bucket.a", "from attempt 1"),
+                               ("CKV_BASE", "aws_s3_bucket.a", "baseline")),
+                       409, "approval_incomplete")
+    assert err["details"]["unmatched"] == [ref("CKV_OLD"), ref("CKV_BASE")]
+    assert "2 acceptances match no open finding" in err["message"]
+    assert run_row(committed_engine, run_id).status == "READY"
+
+
+@pytest.mark.parametrize("reason,code", [("x" * 500, 202), ("  " + "x" * 500 + "  ", 202), ("x" * 501, 422)])
+def test_reason_length_limit_counts_after_trimming(client, committed_engine, reason, code):
+    run_id = ready_run(client, committed_engine, [blocker("A", "needs_user")])
+    r = approve(client, run_id, ("A", "aws_s3_bucket.a", reason))
+    assert r.status_code == code, r.text
+
+
+def test_malformed_body_is_422(client, committed_engine):
+    run_id = ready_run(client, committed_engine, [])
+    assert_error(client.post(f"/api/runs/{run_id}/approve", json={"accepted_findings": [{"check_id": "A"}]}),
+                 422, "validation_error")
+    assert_error(client.post(f"/api/runs/{run_id}/approve", json={"accepted": []}), 422, "validation_error")
+    assert_error(approve(client, run_id, *[("A", f"r{i}", "x") for i in range(201)]), 422, "validation_error")
+    assert_error(approve(client, uuid.uuid4()), 404, "not_found")
+
+
+def test_another_active_run_is_409_with_its_id_and_nothing_written(client, committed_engine):
+    pid = new_project(client)
+    run_id = ready_run(client, committed_engine, [blocker("A", "needs_user")], project_id=pid)
+    other = submit(client, pid, prompt="another").json()["run_id"]  # READY is not active, so allowed
+    before = snapshot(committed_engine, run_id)
+    err = assert_error(approve(client, run_id, ("A", "aws_s3_bucket.a", "ok")), 409, "run_active")
+    assert err["details"] == {"active_run_id": other}
+    assert snapshot(committed_engine, run_id) == before
+    assert before[1] is None  # no acceptances stored
+
+
+def test_success_writes_transition_events_and_acceptances(client, committed_engine):
+    run_id = ready_run(client, committed_engine, [blocker("A", "needs_user", "low"),
+                                                  blocker("B", "llm_fix", "high"), BASELINE_F])
+    set_run(committed_engine, run_id, error={"class": "publish_unavailable"})  # from an earlier try
+    before = event_types(committed_engine, run_id)
+    r = approve(client, run_id, ("B", "aws_s3_bucket.a", " no rule yet; reviewed by hand "),
+                ("A", "aws_s3_bucket.a", "<b>@octocat</b> [x](y)"))
+    assert r.status_code == 202, r.text
+    row = run_row(committed_engine, run_id)
+    assert row.status == "PUBLISHING" and row.error is None
+    assert row.accepted_findings == {"attempt": 2, "findings": [
+        {"tool": "checkov", "check_id": "A", "resource": "aws_s3_bucket.a", "severity": "low",
+         "message": "msg A", "reason": "<b>@octocat</b> [x](y)"},  # stored as typed; escaped on output
+        {"tool": "checkov", "check_id": "B", "resource": "aws_s3_bucket.a", "severity": "high",
+         "message": "msg B", "reason": "no rule yet; reviewed by hand"},
+    ]}
+    assert event_types(committed_engine, run_id)[len(before):] == [
+        ("status", {"from": "READY", "to": "PUBLISHING"}), ("approved", {"attempt": 2, "accepted": 2})]
+    run = client.get(f"/api/runs/{run_id}").json()
+    assert run["accepted_findings"] == row.accepted_findings
+
+
+def test_two_approves_at_once_exactly_one_succeeds(client, committed_engine):
+    run_id = ready_run(client, committed_engine, [blocker("A", "needs_user")])
+    results = []
+    with committed_engine.connect() as conn:
+        tx = conn.begin()
+        conn.execute(select(runs.c.id).where(runs.c.id == run_id).with_for_update())  # hold the row
+        threads = [threading.Thread(target=lambda: results.append(
+            approve(client, run_id, ("A", "aws_s3_bucket.a", "ok")))) for _ in range(2)]
+        for t in threads:
+            t.start()
+        wait_for_lock_waiter(committed_engine, at_least=2)  # both approves queue on the row lock
+        tx.commit()
+    for t in threads:
+        t.join(10)
+    assert sorted(r.status_code for r in results) == [202, 409]
+    loser = next(r for r in results if r.status_code == 409)
+    assert loser.json()["error"]["code"] == "not_ready"
+    assert [t for t, _ in event_types(committed_engine, run_id)].count("approved") == 1
+
+
+def test_placeholder_publisher_returns_to_ready_and_allows_another_approval(client, committed_engine):
+    run_id = ready_run(client, committed_engine, [blocker("A", "needs_user")])
+    assert approve(client, run_id, ("A", "aws_s3_bucket.a", "ok")).status_code == 202
+    assert Worker(committed_engine, parse=parse_stub).run_once()
+    row = run_row(committed_engine, run_id)
+    assert row.status == "READY" and row.locked_by is None
+    assert row.error == {"state": "PUBLISHING", "class": "publish_unavailable",
+                         "message": "Publishing to GitHub isn't available yet"}
+    assert row.accepted_findings["findings"][0]["reason"] == "ok"  # kept for the next try
+    assert event_types(committed_engine, run_id)[-2:] == [
+        ("publish_unavailable", {"message": "Publishing to GitHub isn't available yet"}),
+        ("status", {"from": "PUBLISHING", "to": "READY", "error": row.error}),
+    ]
+    # READY again, so the stream ends and another approval is accepted
+    assert approve(client, run_id, ("A", "aws_s3_bucket.a", "ok")).status_code == 202
+    assert run_row(committed_engine, run_id).error is None
+
+
+@pytest.mark.parametrize("reason,stored", [
+    (" \n  first line\nsecond line 　\t", "first line\nsecond line"),  # inner newline kept
+    (" " * 20 + "x" * 500 + "\n\n", "x" * 500),  # Unicode spaces never count toward 500
+])
+def test_multiline_and_unicode_whitespace_trimmed_before_limit(client, committed_engine, reason, stored):
+    run_id = ready_run(client, committed_engine, [blocker("A", "needs_user")])
+    assert approve(client, run_id, ("A", "aws_s3_bucket.a", reason)).status_code == 202
+    assert run_row(committed_engine, run_id).accepted_findings["findings"][0]["reason"] == stored
+
+
+@pytest.mark.parametrize("reason", [" 　\n\t\r", "   "])
+def test_unicode_only_whitespace_is_a_blank_reason(client, committed_engine, reason):
+    run_id = ready_run(client, committed_engine, [blocker("A", "needs_user")])
+    err = assert_error(approve(client, run_id, ("A", "aws_s3_bucket.a", reason)), 409, "approval_incomplete")
+    assert err["details"]["blank"] == [ref("A")]

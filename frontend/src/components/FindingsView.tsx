@@ -3,7 +3,33 @@ import type { RunOut } from "../api/client";
 import {
   type Finding, type FindingGroups, type FixedFinding, type GoneFinding, blockerCount, decisionWhy, ruleReason,
 } from "../lib/findingGroups";
+import { MAX_REASON_CHARS, type Reasons, findingKey, reasonError } from "../lib/approval";
 import { patchChange, patchSentence } from "../lib/repairWords";
+
+/** Present on the final attempt of a READY run: each blocker gets a reason box. */
+export interface Review {
+  reasons: Reasons;
+  setReason: (key: string, text: string) => void;
+}
+
+function ReasonBox({ f, review }: { f: Finding; review: Review }) {
+  const key = findingKey(f);
+  const value = review.reasons[key] ?? "";
+  const problem = reasonError(value);
+  const id = `reason-${key.replace(/[^A-Za-z0-9_-]/g, "_")}`;
+  return (
+    <div className="mt-2">
+      <label htmlFor={id} className="text-xs font-semibold">Why you accept this finding</label>
+      <textarea id={id} rows={2} value={value} onChange={(e) => review.setReason(key, e.target.value)}
+        placeholder="e.g. Public by design: the site serves static marketing pages."
+        className={`mt-1 block w-full rounded border p-1.5 text-sm ${problem && value.trim() ? "border-red-400" : "border-slate-300"}`} />
+      <p className={`text-xs ${problem ? "text-slate-600" : "text-emerald-800"}`}>
+        {problem ?? "Reason recorded; it goes into the pull request."}{" "}
+        <span className="tabular-nums">({value.trim().length}/{MAX_REASON_CHARS})</span>
+      </p>
+    </div>
+  );
+}
 
 const SEVERITY: Record<Finding["severity"], string> = {
   high: "bg-red-100 text-red-900", medium: "bg-amber-100 text-amber-900", low: "bg-slate-100 text-slate-700",
@@ -35,7 +61,7 @@ function Section({ title, count, tone, children, note }: {
   );
 }
 
-function DecisionItem({ f }: { f: Finding }) {
+function DecisionItem({ f, review }: { f: Finding; review: Review | null }) {
   const why = decisionWhy(f);
   return (
     <li className="rounded bg-white p-2">
@@ -43,6 +69,7 @@ function DecisionItem({ f }: { f: Finding }) {
       <p className="mt-1 text-sm">{f.message}</p>
       <p className="text-xs text-slate-600">Rule: {ruleReason(f)}</p>
       <p className="mt-1 text-xs"><span className="font-semibold">Why it is your decision: {why.label}.</span> {why.detail}</p>
+      {review && <ReasonBox f={f} review={review} />}
     </li>
   );
 }
@@ -74,18 +101,19 @@ function GoneItem({ x }: { x: GoneFinding }) {
   );
 }
 
-function PlainItem({ f }: { f: Finding }) {
+function PlainItem({ f, review = null }: { f: Finding; review?: Review | null }) {
   return (
     <li className="rounded bg-white p-2">
       <Head f={f} />
       <p className="mt-1 text-sm">{f.message}</p>
       <p className="text-xs text-slate-600">{ruleReason(f)}</p>
+      {review && <ReasonBox f={f} review={review} />}
     </li>
   );
 }
 
-export function FindingsView({ groups, validated, spec, final }: {
-  groups: FindingGroups; validated: boolean; spec: RunOut["spec"]; final: boolean;
+export function FindingsView({ groups, validated, spec, final, review }: {
+  groups: FindingGroups; validated: boolean; spec: RunOut["spec"]; final: boolean; review: Review | null;
 }) {
   const blockers = blockerCount(groups);
   return (
@@ -98,12 +126,14 @@ export function FindingsView({ groups, validated, spec, final }: {
       {final && blockers > 0 && (
         <p className="rounded bg-amber-50 p-2 text-sm text-amber-900">
           {blockers} finding{blockers === 1 ? "" : "s"} must be accepted with a written reason before a pull request
-          can be created (decided at approval, Task 16).
+          can be created.
         </p>
       )}
       <Section title="Needs your decision" count={groups.decision.length} tone="border-amber-300 bg-amber-50"
-        note={<p className="text-xs text-amber-900">Read-only for now: you accept or change these at approval.</p>}>
-        {groups.decision.map((f) => <DecisionItem key={`${f.tool}:${f.check_id}:${f.resource}`} f={f} />)}
+        note={<p className="text-xs text-amber-900">
+          {review ? "Accept each one with a reason, or change your request and run again." : "You accept these with a reason when the run is READY."}
+        </p>}>
+        {groups.decision.map((f) => <DecisionItem key={`${f.tool}:${f.check_id}:${f.resource}`} f={f} review={review} />)}
       </Section>
       <Section title="Fixed automatically" count={groups.fixed.length} tone="border-emerald-300 bg-emerald-50">
         {groups.fixed.map((x) => <FixedItem key={`${x.finding.tool}:${x.finding.check_id}:${x.finding.resource}`} x={x} spec={spec} />)}
@@ -116,7 +146,7 @@ export function FindingsView({ groups, validated, spec, final }: {
       )}
       <Section title="Unclassified (no rule for this check)" count={groups.unclassified.length} tone="border-red-300 bg-red-50"
         note={<p className="text-xs text-red-900">No rule covers these checks, so nothing was repaired. They count as open at approval.</p>}>
-        {groups.unclassified.map((f) => <PlainItem key={`${f.tool}:${f.check_id}:${f.resource}`} f={f} />)}
+        {groups.unclassified.map((f) => <PlainItem key={`${f.tool}:${f.check_id}:${f.resource}`} f={f} review={review} />)}
       </Section>
       {groups.repairing.length > 0 && (
         <Section title="Sent to automatic repair" count={groups.repairing.length} tone="border-blue-200 bg-blue-50">
@@ -125,7 +155,7 @@ export function FindingsView({ groups, validated, spec, final }: {
       )}
       {groups.internal.length > 0 && (
         <Section title="Template errors" count={groups.internal.length} tone="border-red-400 bg-red-50">
-          {groups.internal.map((f) => <PlainItem key={`${f.tool}:${f.check_id}:${f.resource}`} f={f} />)}
+          {groups.internal.map((f) => <PlainItem key={`${f.tool}:${f.check_id}:${f.resource}`} f={f} review={review} />)}
         </Section>
       )}
       <details className="rounded border border-slate-200 bg-white p-3">

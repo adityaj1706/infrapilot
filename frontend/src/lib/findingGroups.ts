@@ -59,9 +59,10 @@ export function groupFindings(data: RunFindings, final: boolean): FindingGroups 
   return g;
 }
 
-/** Findings that must be accepted with a reason before approval (Task 16). */
+/** Findings that must be accepted with a reason before approval: every class but
+ * accepted_baseline (internal never reaches READY, but would block too). */
 export function blockerCount(g: FindingGroups): number {
-  return g.decision.length + g.unclassified.length;
+  return g.decision.length + g.unclassified.length + g.internal.length;
 }
 
 /** "Findings (2 to decide · 3 fixed · 1 unclassified · 12 accepted)". */
