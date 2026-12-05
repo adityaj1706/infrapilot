@@ -83,6 +83,9 @@ make test-llm    one live Gemini test (marker: llm; needs LLM_API_KEY; not in CI
 make test-github one live PR in the sandbox repo (marker: github; needs GITHUB_TOKEN and
                  INFRAPILOT_GITHUB_TEST_REPO; not in CI)
 make eval        parser evals with the real API (backend/evals; not in CI)
+make test-e2e    Playwright (frontend/e2e): replay worker, real API, sandbox, PostgreSQL;
+                 database <db>_e2e, API 8001, web 5174 (built app, vite preview); fails if
+                 those ports are taken (needs make db and the sandbox image)
 ```
 
 ## Stack (fixed)
@@ -171,3 +174,17 @@ Sandbox containers carry `infrapilot.sandbox=1` and `infrapilot.run_id` labels
 start and every 5 min (`app/runs/cleanup.py`, pure `removal_reason`): removes a labelled
 container when its run is READY/terminal, active with a stale heartbeat, or unknown to this
 database and older than 1 h; never one without a `run_id` label. Docker down: a warning.
+Retry (Task 19): a FAILED run's Retry button submits the same prompt with `parent_run_id`
+(same project, else 422 `invalid_parent_run`; part of the idempotency comparison); the run
+page links to its parent. Replay mode (`REPLAY_MODE=1`, worker; `app/integrations/replay.py`,
+recordings in `app/integrations/recorded/`): recorded Gemini spec through the real parser,
+recorded Infracost report (version tagged `+replay`, so never a cost-cache hit for a real run),
+fake publisher (`https://replay.invalid/...`); a `replay` event at QUEUED -> PARSING,
+`RunOut.replay`, a banner and timeline entry. Refuses to start with `GITHUB_TOKEN` set.
+`DELETE /projects/{id}`: locks the project, then its runs; 409 `project_busy` with
+`active_run_ids` while any run is active; else 204 and ON DELETE CASCADE. A submit that loses
+the race gets 404 (foreign key), never a 500 or an orphan. Delete dialog on the home page
+(type the name); a deleted run's page says "This run no longer exists". CORS origins:
+`CORS_ORIGINS` (`ApiSettings`; methods GET, POST, DELETE). Playwright: `frontend/e2e/`
+(replay flow and delete against the real stack; failure states with route mocks). CI job
+`docker`: images, `make test-integration`, `make test-acceptance`, `make test-e2e`.
