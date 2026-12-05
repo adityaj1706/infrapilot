@@ -94,10 +94,20 @@ Sandbox known gap: writable root filesystem and no total disk quota (P1).
 API (`make api`, `app/api/`): projects, submit (Idempotency-Key), run status,
 files, findings, cancel, SSE events (`event: end` closes the stream at READY or a
 terminal state). Demo user only; 503 `demo_user_missing` until `make seed`.
-No approve endpoint yet (publish task). Every new run starts with a
+Approve (`POST /runs/{id}/approve`, `app/runs/approval.py`): every open finding on the
+latest attempt that is not `accepted_baseline` needs one acceptance with a non-blank
+reason (409 `approval_incomplete` naming missing/blank/duplicate/unmatched; 409
+`not_ready`; 409 `run_active` with `active_run_id`, nothing written). Row locked;
+READY -> PUBLISHING, `status` and `approved` events and `runs.accepted_findings`
+(migration 0002) in one transaction. `app/runs/pr_description.py` builds the PR body
+(user text in code spans; kept under 60,000 characters). PUBLISHING is a
+PLACEHOLDER handler (`steps.publishing`, replaced by Task 17): back to READY with
+"Publishing to GitHub isn't available yet". A system error or the recovery cap in
+PUBLISHING returns to READY (`worker.failure_target`). Every new run starts with a
 `created` event (API submit and enqueue, same transaction).
 Web (`make web`, `frontend/`): home (projects, prompt, examples) and run page
-(timeline via SSE with readable repair entries, Spec tab with Changed by repair/You
+(reason box per blocker and a "Create pull request" footer, `src/lib/approval.ts`;
+timeline via SSE with readable repair entries, Spec tab with Changed by repair/You
 asked/Assumed tags, Files tab with Shiki, Findings tab; attempt selector on both).
 Vitest for pure logic in `src/lib/`; no Playwright yet. Types come from OpenAPI.
 Worker (`python -m app.runs.worker`, `python -m app.runs.enqueue --prompt`):

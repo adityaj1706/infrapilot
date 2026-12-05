@@ -170,6 +170,9 @@ Accept: API tests for not-READY, unaccepted blocker (a low-severity
 `needs_user`, an open `auto_fix` and an `llm_fix` each block), accepted
 blocker, a blank reason (409), another active run (409, nothing written),
 and success with the reasons in the PR description.
+Until Task 17, PUBLISHING runs a PLACEHOLDER (`steps.publishing`) that returns
+the run to READY with "Publishing to GitHub isn't available yet"; Task 17
+replaces it and uses `app/runs/pr_description.build_pr_description`.
 
 ### Task 17: GitHub publisher and generated README
 - `app/integrations/github.py`: Git Data API (blobs, tree, commit, ref) so
