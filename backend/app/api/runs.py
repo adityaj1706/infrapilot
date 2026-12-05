@@ -1,4 +1,4 @@
-"""Runs: submit, read status, files and findings, cancel.
+"""Runs: submit, read status, files and findings, cancel, approve.
 
 Concurrency rests on database constraints, never on check-then-insert:
 `uq_runs_one_active_per_project` allows one active run per project, and
@@ -27,6 +27,8 @@ from app.api.deps import (
 )
 from app.api.errors import ApiError, not_found
 from app.api.schemas import (
+    ApproveRequest,
+    ApproveResult,
     AttemptSummary,
     CancelResult,
     Cost,
@@ -46,6 +48,7 @@ from app.findings.report import (
     scan_completed,
 )
 from app.models.tables import Artifact, RunAttempt, RunEvent
+from app.runs.approval import Acceptance, Approval, check_approval, describe
 from app.runs.enqueue import ONE_ACTIVE_INDEX, insert_created_event
 from app.runs.states import ACTIVE, TERMINAL, RunStatus, assert_transition
 from app.spec.secrets import find_secret, secret_message
@@ -161,6 +164,16 @@ def _stored_cost(run_id: uuid.UUID, raw: dict[str, Any] | None) -> Cost | None:
         return None
 
 
+def _stored_approval(run_id: uuid.UUID, raw: dict[str, Any] | None) -> Approval | None:
+    if raw is None:
+        return None
+    try:
+        return Approval.model_validate(raw)
+    except ValidationError:
+        log.warning("stored acceptances unreadable", extra={"run_id": run_id})
+        return None
+
+
 @router.get("/runs/{run_id}", response_model=RunOut)
 def get_run(run_id: uuid.UUID, engine: EngineDep, user_id: UserIdDep) -> RunOut:
     with engine.connect() as conn:
@@ -175,6 +188,7 @@ def get_run(run_id: uuid.UUID, engine: EngineDep, user_id: UserIdDep) -> RunOut:
         ).all()
         repairs = applied_patches(_records(conn, run_id))
     return RunOut(
+        accepted_findings=_stored_approval(r.id, r.accepted_findings),
         id=r.id, project_id=r.project_id, status=r.status, prompt=r.prompt, spec=r.spec,
         explicit_paths=r.explicit_paths, attempt_count=r.attempt_count,
         attempts=[AttemptSummary(**a._mapping) for a in rows], repairs=repairs,
@@ -265,3 +279,63 @@ def cancel_run(run_id: uuid.UUID, engine: EngineDep, user_id: UserIdDep) -> Canc
                          .values(cancel_requested=True, updated_at=func.now()))
             _event(conn, run_id, "cancel_requested", {"status": current.value})
         return CancelResult(status=current.value, cancel_requested=True)
+
+
+# --- approve --------------------------------------------------------------
+
+
+def _approve(engine: Engine, run_id: uuid.UUID, user_id: int, body: ApproveRequest) -> None:
+    """Check the gate and move READY -> PUBLISHING, all in one transaction.
+    Raises ApiError, or IntegrityError from the active-run index."""
+    with engine.begin() as conn:
+        # FOR UPDATE: a second approve waits here, then sees PUBLISHING and gets 409.
+        row = conn.execute(
+            owned_run_query(run_id, user_id, runs.c.status, runs.c.attempt_count)
+            .with_for_update(of=runs)
+        ).first()
+        if row is None:
+            raise not_found("run")
+        current = S(row.status)
+        if current != S.READY:
+            raise ApiError(409, "not_ready", f"run is {current.value}; only a READY run can be approved",
+                           status=current.value)
+        stored = conn.scalar(select(attempts.c.findings).where(
+            attempts.c.run_id == run_id, attempts.c.attempt_no == row.attempt_count))
+        findings = [Finding.model_validate(f) for f in stored or []]
+        gate = check_approval(findings, [Acceptance(a.check_id, a.resource, a.reason)
+                                         for a in body.accepted_findings])
+        if not gate.ok:
+            raise ApiError(409, "approval_incomplete", describe(gate),
+                           missing=gate.missing, blank=gate.blank, duplicate=gate.duplicate,
+                           unmatched=gate.unmatched)
+
+        assert_transition(current, S.PUBLISHING)
+        approval = Approval(attempt=row.attempt_count, findings=gate.accepted)
+        # PUBLISHING is active: if another run in the project is active, this UPDATE
+        # violates uq_runs_one_active_per_project and the whole transaction rolls back.
+        conn.execute(update(runs).where(runs.c.id == run_id).values(
+            status=S.PUBLISHING.value, accepted_findings=approval.model_dump(mode="json"),
+            error=None, updated_at=func.now()))
+        _event(conn, run_id, "status", {"from": current.value, "to": S.PUBLISHING.value})
+        _event(conn, run_id, "approved", {"attempt": row.attempt_count, "accepted": len(gate.accepted)})
+
+
+@router.post("/runs/{run_id}/approve", status_code=status.HTTP_202_ACCEPTED,
+             response_model=ApproveResult)
+def approve_run(run_id: uuid.UUID, body: ApproveRequest, engine: EngineDep,
+                user_id: UserIdDep) -> ApproveResult:
+    """Accept every open finding with a reason and start publishing."""
+    try:
+        _approve(engine, run_id, user_id, body)
+    except IntegrityError as exc:
+        if getattr(getattr(exc.orig, "diag", None), "constraint_name", None) != ONE_ACTIVE_INDEX:
+            raise
+        # Rolled back: nothing was written. Name the run that holds the slot.
+        with engine.connect() as conn:
+            project_id = conn.scalar(select(runs.c.project_id).where(runs.c.id == run_id))
+            active_id = conn.scalar(select(runs.c.id).where(
+                runs.c.project_id == project_id, runs.c.status.in_([s.value for s in ACTIVE])))
+        details = {"active_run_id": str(active_id)} if active_id is not None else {}
+        raise ApiError(409, "run_active", "another run in this project is still working; approve again "
+                       "when it has finished", **details) from None
+    return ApproveResult(status=S.PUBLISHING)
