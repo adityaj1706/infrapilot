@@ -56,6 +56,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/runs/{run_id}/pr": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Pr
+         * @description The run's pull request; 404 until it is published.
+         */
+        get: operations["get_pr_api_runs__run_id__pr_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/runs/{run_id}/files": {
         parameters: {
             query?: never;
@@ -435,6 +455,15 @@ export interface components {
             created_at: string;
             last_run: components["schemas"]["RunSummary"] | null;
         };
+        /** PullRequestOut */
+        PullRequestOut: {
+            /** Url */
+            url: string;
+            /** Number */
+            number: number;
+            /** Branch */
+            branch: string;
+        };
         /** RunAccepted */
         RunAccepted: {
             /**
@@ -524,8 +553,7 @@ export interface components {
             /** Cancel Requested */
             cancel_requested: boolean;
             accepted_findings: components["schemas"]["Approval"] | null;
-            /** Pr */
-            pr?: null;
+            pr: components["schemas"]["PullRequestOut"] | null;
             /**
              * Created At
              * Format: date-time
@@ -709,6 +737,46 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RunOut"];
+                };
+            };
+            /** @description Client Error */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Server Error */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    get_pr_api_runs__run_id__pr_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PullRequestOut"];
                 };
             };
             /** @description Client Error */

@@ -20,15 +20,17 @@ from app.api import runs as runs_module
 from app.api.main import create_app
 from app.findings import rules
 from app.findings.models import FindingClass
+from app.integrations.github import PublishError
 from app.models.seed import DEMO_USER_NAME
 from app.models.tables import Artifact, Project, Run, RunAttempt, RunEvent, User
-from app.runs.steps import parse_stub
+from app.runs.steps import DEMO_SPEC, parse_stub
 from app.runs.worker import Worker
 from app.sandbox.runner import SandboxResult
 from app.spec.models import InfraSpec
 from tests.db.test_worker import (
     HAPPY_EVENTS,
     FakeEstimate,
+    FakePublisher,
     FakeSandbox,
     ScriptedSandbox,
     _step,
@@ -60,8 +62,8 @@ def client(committed_engine):
         yield c
 
 
-def new_project(client, name="p") -> int:
-    r = client.post("/api/projects", json={"name": name})
+def new_project(client, name="p", github_repo="acme/infra") -> int:
+    r = client.post("/api/projects", json={"name": name, "github_repo": github_repo})
     assert r.status_code == 201, r.text
     return r.json()["id"]
 
@@ -144,7 +146,7 @@ def read_stream(client, run_id, headers=None):
 
 
 def test_project_run_status_and_files_end_to_end(client, committed_engine):
-    pid = new_project(client, "infra")
+    pid = new_project(client, "infra", github_repo=None)
     listed = client.get("/api/projects").json()
     assert listed == [{"id": pid, "name": "infra", "github_repo": None,
                        "created_at": listed[0]["created_at"], "last_run": None}]
@@ -159,7 +161,8 @@ def test_project_run_status_and_files_end_to_end(client, committed_engine):
     assert client.get(f"/api/runs/{run_id}/files").json() == {"attempt": None, "files": []}
 
     # The worker (fake sandbox) takes it to READY; the API only reads the result.
-    assert Worker(committed_engine, parse=parse_stub, sandbox=FakeSandbox()).run_once()
+    assert Worker(committed_engine, publish=FakePublisher(), parse=parse_stub,
+                  sandbox=FakeSandbox()).run_once()
     run = client.get(f"/api/runs/{run_id}").json()
     assert run["status"] == "READY" and run["spec"]["name"] == "demo"
     assert [a["attempt_no"] for a in run["attempts"]] == [1]
@@ -222,7 +225,7 @@ def run_two_attempts(client, engine, second) -> str:
     """Attempt 1 has an auto_fix finding (repaired); attempt 2's sandbox result is `second`."""
     run_id = submit(client, new_project(client)).json()["run_id"]
     sandbox = ResultSandbox(with_checkov(checkov_report(("CKV_AWS_21", "aws_s3_bucket.uploads"))), second)
-    assert Worker(engine, parse=lambda p: REPAIR_SPEC, sandbox=sandbox).run_once()
+    assert Worker(engine, publish=FakePublisher(), parse=lambda p: REPAIR_SPEC, sandbox=sandbox).run_once()
     return run_id
 
 
@@ -265,7 +268,7 @@ def repaired_run(client, engine) -> str:
     locked = ("CKV_AWS_56", "aws_s3_bucket_public_access_block.site")
     sandbox = ScriptedSandbox(checkov_report(("CKV_AWS_21", "aws_s3_bucket.uploads"), locked),
                               checkov_report(locked))
-    assert Worker(engine, parse=lambda p: REPAIR_SPEC, sandbox=sandbox).run_once()
+    assert Worker(engine, publish=FakePublisher(), parse=lambda p: REPAIR_SPEC, sandbox=sandbox).run_once()
     return run_id
 
 
@@ -313,7 +316,7 @@ def test_a_stated_field_is_never_repaired_and_is_the_users_decision(client, comm
     other = ("CKV_AWS_21", "aws_s3_bucket.other")
     run_id = submit(client, new_project(client)).json()["run_id"]
     sandbox = ScriptedSandbox(checkov_report(stated, other), checkov_report(stated))
-    assert Worker(committed_engine, parse=lambda p: spec, sandbox=sandbox).run_once()
+    assert Worker(committed_engine, publish=FakePublisher(), parse=lambda p: spec, sandbox=sandbox).run_once()
 
     run = client.get(f"/api/runs/{run_id}").json()
     assert run["status"] == "READY"
@@ -338,7 +341,7 @@ def _pointer(doc, path):
 def test_run_returns_the_estimate_or_why_there_is_none(client, committed_engine):
     run_id = submit(client, new_project(client)).json()["run_id"]
     assert client.get(f"/api/runs/{run_id}").json()["cost"] is None  # not estimated yet
-    assert Worker(committed_engine, parse=parse_stub, sandbox=FakeSandbox(),
+    assert Worker(committed_engine, publish=FakePublisher(), parse=parse_stub, sandbox=FakeSandbox(),
                   estimate=FakeEstimate()).run_once()
     run = client.get(f"/api/runs/{run_id}").json()
     assert run["cost_source"] == "infracost"
@@ -488,7 +491,8 @@ def test_cancel_unclaimed_queued_run_is_immediate(client, committed_engine):
     assert run_row(committed_engine, run_id).status == "CANCELED"
     assert [(e.type, e.payload) for e in event_types(committed_engine, run_id)] == [
         CREATED, ("status", {"from": "QUEUED", "to": "CANCELED"})]
-    assert Worker(committed_engine, parse=parse_stub, sandbox=FakeSandbox()).claim() is None
+    assert Worker(committed_engine, publish=FakePublisher(), parse=parse_stub,
+                  sandbox=FakeSandbox()).claim() is None
 
 
 @pytest.mark.parametrize("status,locked_by", [("PARSING", "w1"), ("VALIDATING", "w1"),
@@ -557,7 +561,7 @@ def test_claim_skips_a_run_while_cancel_holds_its_lock(client, committed_engine,
     t = threading.Thread(target=lambda: result.update(r=client.post(f"/api/runs/{run_id}/cancel")))
     t.start()
     assert inside.wait(10)
-    worker = Worker(committed_engine, parse=parse_stub, sandbox=FakeSandbox())
+    worker = Worker(committed_engine, publish=FakePublisher(), parse=parse_stub, sandbox=FakeSandbox())
     assert worker.claim() is None  # SKIP LOCKED: does not wait, does not take it
     release.set()
     t.join(10)
@@ -590,7 +594,8 @@ def race_claim_and_cancel(client, worker, run_id):
 
 
 def test_cancel_racing_a_claim_is_canceled_or_claimed_never_both(client, committed_engine):
-    worker = Worker(committed_engine, parse=parse_stub, sandbox=FakeSandbox(), worker_id="racer")
+    worker = Worker(committed_engine, publish=FakePublisher(), parse=parse_stub, sandbox=FakeSandbox(),
+                    worker_id="racer")
     outcomes = set()
     for i in range(25):
         run_id = submit(client, new_project(client, f"p{i}")).json()["run_id"]
@@ -615,7 +620,7 @@ def test_sse_streams_a_live_run_in_order_until_ready(client, committed_engine):
 
     def work():
         time.sleep(0.2)  # the stream is already polling a QUEUED run
-        Worker(committed_engine, parse=parse_stub, sandbox=FakeSandbox()).run_once()
+        Worker(committed_engine, publish=FakePublisher(), parse=parse_stub, sandbox=FakeSandbox()).run_once()
 
     t = threading.Thread(target=work)
     t.start()
@@ -868,7 +873,7 @@ def test_another_active_run_is_409_with_its_id_and_nothing_written(client, commi
 def test_success_writes_transition_events_and_acceptances(client, committed_engine):
     run_id = ready_run(client, committed_engine, [blocker("A", "needs_user", "low"),
                                                   blocker("B", "llm_fix", "high"), BASELINE_F])
-    set_run(committed_engine, run_id, error={"class": "publish_unavailable"})  # from an earlier try
+    set_run(committed_engine, run_id, error={"class": "github_unavailable"})  # from an earlier try
     before = event_types(committed_engine, run_id)
     r = approve(client, run_id, ("B", "aws_s3_bucket.a", " no rule yet; reviewed by hand "),
                 ("A", "aws_s3_bucket.a", "<b>@octocat</b> [x](y)"))
@@ -907,22 +912,60 @@ def test_two_approves_at_once_exactly_one_succeeds(client, committed_engine):
     assert [t for t, _ in event_types(committed_engine, run_id)].count("approved") == 1
 
 
-def test_placeholder_publisher_returns_to_ready_and_allows_another_approval(client, committed_engine):
+def test_approve_then_publish_ends_published_with_the_pr(client, committed_engine):
+    run_id = ready_run(client, committed_engine, [blocker("A", "needs_user")])
+    assert_error(client.get(f"/api/runs/{run_id}/pr"), 404, "not_found")  # not published yet
+    assert client.get(f"/api/runs/{run_id}").json()["pr"] is None
+    assert approve(client, run_id, ("A", "aws_s3_bucket.a", "ok")).status_code == 202
+    publish = FakePublisher()
+    worker = Worker(committed_engine, publish=publish, parse=parse_stub)
+    with committed_engine.begin() as conn:  # files of the approved attempt
+        conn.execute(insert(artifacts).values(run_id=run_id, attempt_no=2, path="versions.tf",
+                                              content="terraform {}\n", sha256="x"))
+    set_run(committed_engine, run_id, spec=DEMO_SPEC)
+    assert worker.run_once()
+    pr = {"url": "https://github.com/acme/infra/pull/7", "number": 7,
+          "branch": f"infrapilot/run-{run_id.replace('-', '')[:12]}"}
+    assert run_row(committed_engine, run_id).status == "PUBLISHED"
+    assert client.get(f"/api/runs/{run_id}/pr").json() == pr
+    assert client.get(f"/api/runs/{run_id}").json()["pr"] == pr
+    assert publish.calls[0].repo == "acme/infra"
+    assert_error(client.get(f"/api/runs/{uuid.uuid4()}/pr"), 404, "not_found")
+
+
+def test_publish_failure_returns_to_ready_and_allows_another_approval(client, committed_engine):
     run_id = ready_run(client, committed_engine, [blocker("A", "needs_user")])
     assert approve(client, run_id, ("A", "aws_s3_bucket.a", "ok")).status_code == 202
-    assert Worker(committed_engine, parse=parse_stub).run_once()
+    failing = FakePublisher(PublishError("github_not_configured", "GitHub token not configured"))
+    with committed_engine.begin() as conn:
+        conn.execute(insert(artifacts).values(run_id=run_id, attempt_no=2, path="versions.tf",
+                                              content="terraform {}\n", sha256="x"))
+    set_run(committed_engine, run_id, spec=DEMO_SPEC)
+    assert Worker(committed_engine, publish=failing, parse=parse_stub).run_once()
     row = run_row(committed_engine, run_id)
     assert row.status == "READY" and row.locked_by is None
-    assert row.error == {"state": "PUBLISHING", "class": "publish_unavailable",
-                         "message": "Publishing to GitHub isn't available yet"}
+    assert row.error == {"state": "PUBLISHING", "class": "github_not_configured",
+                         "message": "GitHub token not configured"}
     assert row.accepted_findings["findings"][0]["reason"] == "ok"  # kept for the next try
     assert event_types(committed_engine, run_id)[-2:] == [
-        ("publish_unavailable", {"message": "Publishing to GitHub isn't available yet"}),
+        ("publish_failed", {"class": "github_not_configured", "message": "GitHub token not configured"}),
         ("status", {"from": "PUBLISHING", "to": "READY", "error": row.error}),
     ]
+    assert client.get(f"/api/runs/{run_id}").json()["error"] == row.error  # what the run page shows
+    assert_error(client.get(f"/api/runs/{run_id}/pr"), 404, "not_found")
     # READY again, so the stream ends and another approval is accepted
     assert approve(client, run_id, ("A", "aws_s3_bucket.a", "ok")).status_code == 202
     assert run_row(committed_engine, run_id).error is None
+
+
+def test_approve_without_a_github_repo_is_409_and_writes_nothing(client, committed_engine):
+    pid = new_project(client, github_repo=None)
+    run_id = ready_run(client, committed_engine, [blocker("A", "needs_user")], project_id=pid)
+    before = snapshot(committed_engine, run_id)
+    err = assert_error(approve(client, run_id, ("A", "aws_s3_bucket.a", "ok")), 409, "no_github_repo")
+    assert "GitHub repository" in err["message"]
+    assert snapshot(committed_engine, run_id) == before and before[0] == "READY"
+
 
 
 @pytest.mark.parametrize("reason,stored", [

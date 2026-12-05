@@ -1,4 +1,4 @@
-.PHONY: install api web api-types test test-llm eval test-integration test-acceptance test-db lint db migrate seed sandbox infracost lock-sandbox
+.PHONY: install api web api-types test test-llm test-github eval test-integration test-acceptance test-db lint db migrate seed sandbox infracost lock-sandbox
 
 VENV := backend/.venv
 PY := $(VENV)/bin/python
@@ -30,6 +30,11 @@ test:
 # Real LLM API calls (needs LLM_API_KEY). Never run in CI.
 test-llm:
 	cd backend && .venv/bin/python -m pytest -q -m llm tests/live
+
+# Opens a real PR in the sandbox test repository (needs GITHUB_TOKEN and
+# INFRAPILOT_GITHUB_TEST_REPO=adityaj1706/infrapilot-sandbox-repo). Never run in CI.
+test-github:
+	cd backend && .venv/bin/python -m pytest -q -s -m github tests/live
 
 # Scores the parser against backend/evals/cases.json with the real API (about 10-20 calls).
 eval:

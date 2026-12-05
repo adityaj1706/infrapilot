@@ -42,6 +42,11 @@ class Settings(BaseSettings):
     # worker reads it, and only the cost container receives it.
     infracost_api_key: SecretStr | None = None
 
+    # Fine-grained token for one repository (Contents and Pull requests read/write).
+    # Optional: without it, approved runs return to READY with "GitHub token not
+    # configured". Only the worker reads it; it is sent only to api.github.com.
+    github_token: SecretStr | None = None
+
 
 @lru_cache
 def get_settings() -> Settings:

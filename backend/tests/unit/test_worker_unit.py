@@ -9,6 +9,7 @@ import pytest
 
 from app.core.logging import JsonFormatter
 from app.core.settings import Settings
+from app.integrations.github import GitHubPublisher, not_configured
 from app.runs import worker as worker_mod
 from app.runs.steps import DEMO_SPEC, parse_stub
 from app.runs.worker import Heartbeat, Worker
@@ -147,17 +148,21 @@ def test_heartbeat_marks_lost_and_exits_when_lease_is_gone():
 
 # --- config and idle wait ----------------------------------------------------------
 
+def no_publish(req):
+    raise AssertionError("not called")
+
+
 @pytest.mark.parametrize(
     "kw",
     [{"heartbeat_s": 61, "stale_after_s": 180}, {"idle_s": 0}, {"stale_after_s": -1}, {"max_recoveries": -1}],
 )
 def test_bad_worker_config_rejected(kw):
     with pytest.raises(ValueError):
-        Worker(engine=None, parse=parse_stub, **kw)
+        Worker(engine=None, parse=parse_stub, publish=no_publish, **kw)
 
 
 def test_idle_wait_uses_configured_interval(monkeypatch):
-    w = Worker(engine=None, parse=parse_stub, idle_s=0.25)
+    w = Worker(engine=None, parse=parse_stub, publish=no_publish, idle_s=0.25)
     monkeypatch.setattr(w, "run_once", lambda: False)
     waits = []
 
@@ -173,7 +178,7 @@ def test_idle_wait_uses_configured_interval(monkeypatch):
 
 
 def test_no_idle_wait_after_work(monkeypatch):
-    w = Worker(engine=None, parse=parse_stub, idle_s=5)
+    w = Worker(engine=None, parse=parse_stub, publish=no_publish, idle_s=5)
     calls = iter([True, True, False])
     monkeypatch.setattr(w, "run_once", lambda: next(calls))
     waits = []
@@ -213,11 +218,53 @@ def test_cli_flags_reach_the_worker(monkeypatch):
         raise AssertionError("not called")
 
     monkeypatch.setattr(worker_mod, "make_estimate", lambda settings: estimate)
+    monkeypatch.setattr(worker_mod, "make_publish", lambda settings: no_publish)
     monkeypatch.setattr("app.core.db.make_engine", lambda: FakeEngine())
     assert worker_mod.main(["--stale-after", "3", "--heartbeat", "1", "--idle", "0.5",
                             "--max-recoveries", "2"]) == 0
-    assert seen == {"parse": parse, "estimate": estimate, "stale_after_s": 3.0, "heartbeat_s": 1.0,
-                    "idle_s": 0.5, "max_recoveries": 2}
+    assert seen == {"parse": parse, "estimate": estimate, "publish": no_publish, "stale_after_s": 3.0,
+                    "heartbeat_s": 1.0, "idle_s": 0.5, "max_recoveries": 2}
+
+
+def test_publisher_is_a_required_worker_argument():
+    with pytest.raises(TypeError, match="publish"):
+        Worker(engine=None, parse=parse_stub)  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("token", [None, "", "   "])
+def test_no_github_token_starts_with_one_warning_and_the_not_configured_publisher(monkeypatch, caplog, token):
+    settings = Settings(_env_file=None, database_url="postgresql://unused", llm_provider="fake",
+                        github_token=token)
+    assert worker_mod.make_publish(settings) is None
+    seen = {}
+
+    class FakeWorker:
+        def __init__(self, engine, **kw):
+            seen.update(kw)
+
+        def run_forever(self, stop):
+            pass
+
+    class FakeEngine:
+        def dispose(self):
+            pass
+
+    monkeypatch.setattr(worker_mod, "get_settings", lambda: settings)
+    monkeypatch.setattr(worker_mod, "Worker", FakeWorker)
+    monkeypatch.setattr("app.core.logging.configure_logging", lambda: None)
+    monkeypatch.setattr("app.core.db.make_engine", lambda: FakeEngine())
+    with caplog.at_level(logging.WARNING, logger="app.runs.worker"):
+        assert worker_mod.main([]) == 0
+    assert seen["publish"] is not_configured
+    assert [r.getMessage() for r in caplog.records if "GITHUB_TOKEN" in r.getMessage()] == [
+        'GITHUB_TOKEN not set: approved runs return to READY with "GitHub token not configured"']
+
+
+def test_github_token_gives_the_real_publisher_without_exposing_it():
+    settings = Settings(_env_file=None, database_url="postgresql://unused", github_token="github_pat_SECRETX")  # noqa: S106
+    pub = worker_mod.make_publish(settings)
+    assert isinstance(pub, GitHubPublisher)
+    assert "SECRETX" not in repr(pub) and "SECRETX" not in repr(settings)
 
 
 @pytest.mark.parametrize("key", [None, "", "   "])

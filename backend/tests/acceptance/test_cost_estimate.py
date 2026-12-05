@@ -21,6 +21,7 @@ from sqlalchemy import insert, select
 
 from app.api.main import create_app
 from app.core.settings import Settings
+from app.integrations.github import not_configured
 from app.integrations.infracost import run_infracost
 from app.models.seed import DEMO_USER_NAME
 from app.models.tables import Project, Run, RunEvent, User
@@ -49,7 +50,7 @@ def run_to_ready(engine, estimate) -> tuple[dict, list[dict]]:
                                   .returning(Project.id)).scalar_one()
         run_id = conn.execute(insert(Run).values(project_id=project_id, prompt="shop data")
                               .returning(Run.id)).scalar_one()
-    Worker(engine, parse=parse_shop_data, estimate=estimate,
+    Worker(engine, parse=parse_shop_data, estimate=estimate, publish=not_configured,
            worker_id=f"cost-{uuid.uuid4().hex[:6]}").run_once()
     with TestClient(create_app(engine)) as client:
         run = client.get(f"/api/runs/{run_id}").json()

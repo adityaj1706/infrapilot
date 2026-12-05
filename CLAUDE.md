@@ -75,6 +75,8 @@ make test-integration  build the image, run Docker tests (marker: docker)
 make test-acceptance   worker crash/recovery and cost tests (markers: docker and db; needs make db)
 make lock-sandbox      re-lock checkov deps with hashes (sandbox/requirements.txt)
 make test-llm    one live Gemini test (marker: llm; needs LLM_API_KEY; not in CI)
+make test-github one live PR in the sandbox repo (marker: github; needs GITHUB_TOKEN and
+                 INFRAPILOT_GITHUB_TEST_REPO; not in CI)
 make eval        parser evals with the real API (backend/evals; not in CI)
 ```
 
@@ -100,13 +102,30 @@ reason (409 `approval_incomplete` naming missing/blank/duplicate/unmatched; 409
 `not_ready`; 409 `run_active` with `active_run_id`, nothing written). Row locked;
 READY -> PUBLISHING, `status` and `approved` events and `runs.accepted_findings`
 (migration 0002) in one transaction. `app/runs/pr_description.py` builds the PR body
-(user text in code spans; kept under 60,000 characters). PUBLISHING is a
-PLACEHOLDER handler (`steps.publishing`, replaced by Task 17): back to READY with
-"Publishing to GitHub isn't available yet". A system error or the recovery cap in
-PUBLISHING returns to READY (`worker.failure_target`). Every new run starts with a
+(user text in code spans; kept under 60,000 characters). Approve is 409
+`no_github_repo` when the project has no repository (nothing written).
+PUBLISHING (`steps.publishing`, `app/integrations/github.py`, httpx, REST API
+2026-03-10) puts the final attempt's files plus a generated `README.md`
+(`app/runs/readme.py`, `app/runs/templates/README.md.j2`) in ONE commit on
+`infrapilot/run-<12 hex>` in `infra/<project slug>-<project id>/`, based on the
+repo's default branch, then opens or reuses the PR: PUBLISHED with `pr_url`,
+`pr_number`, `branch` and a `published` event; any failure goes back to READY with
+the error and a `publish_failed` event. Reruns reuse the branch, skip the commit when
+the tree is unchanged, and reuse the open PR. Reruns build on the branch head (commits
+others pushed there are kept); a 422 on the ref update (branch moved) re-reads and
+rebuilds once, then READY `branch_changed`. Only generated file names are ever
+deleted from the folder. 401/403/404/invalid repo: no retry; 5xx, network errors and
+rate limits: 3 retries within 60 s. `Worker(publish=...)` is required; no
+`GITHUB_TOKEN`: one startup warning, publishes return "GitHub token not configured".
+`GET /runs/{id}/pr` returns `{url, number, branch}` or 404. `make test-github` opens a
+real PR (marker `github`; only `adityaj1706/infrapilot-sandbox-repo`), then closes it and
+deletes its branch unless `KEEP_GITHUB_TEST_PR=1`. A system error
+or the recovery cap in PUBLISHING returns to READY (`worker.failure_target`). Every new run starts with a
 `created` event (API submit and enqueue, same transaction).
-Web (`make web`, `frontend/`): home (projects, prompt, examples) and run page
-(reason box per blocker and a "Create pull request" footer, `src/lib/approval.ts`;
+Web (`make web`, `frontend/`): home (projects with an optional repository, prompt,
+examples) and run page (reason box per blocker and a "Create pull request" footer,
+`src/lib/approval.ts`; the PR link when PUBLISHED and the publish error in plain words
+after a bounce, `src/lib/publish.ts`;
 timeline via SSE with readable repair entries, Spec tab with Changed by repair/You
 asked/Assumed tags, Files tab with Shiki, Findings tab; attempt selector on both).
 Vitest for pure logic in `src/lib/`; no Playwright yet. Types come from OpenAPI.

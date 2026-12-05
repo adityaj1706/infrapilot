@@ -169,7 +169,7 @@ def test_every_limit_near_the_boundary_is_respected(monkeypatch):
     full = build_pr_description(run(findings=findings))
     import app.runs.pr_description as prd
     note = len("\n12 more accepted findings not shown; see the run in InfraPilot for the full list.")
-    base = len(full) - sum(len(prd._accepted_line(f)) + 1 for f in findings) + 1
+    base = len(full) - sum(len(prd.accepted_line(f)) + 1 for f in findings) + 1
     for limit in range(base + note, len(full) + 2):
         monkeypatch.setattr(prd, "MAX_BODY_CHARS", limit)
         md = build_pr_description(run(findings=findings))

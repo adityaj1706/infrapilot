@@ -18,6 +18,7 @@ import requests
 from sqlalchemy import create_engine, func, select, text, update
 from sqlalchemy.exc import OperationalError
 
+from app.integrations.github import PublishError, PublishRequest, PullRequest
 from app.integrations.infracost import InfracostError, files_hash, parse_output
 from app.integrations.llm import FakeLLMClient, LLMTransientError
 from app.models.tables import Artifact, Project, Run, RunAttempt, RunEvent, User
@@ -73,12 +74,27 @@ class FakeSandbox:
         return self.outcome
 
 
-def new_run(engine, prompt="a bucket", **values) -> uuid.UUID:
+class FakePublisher:
+    """Records each PublishRequest; returns a PR or raises `outcome`."""
+
+    def __init__(self, outcome=None):
+        self.outcome = outcome
+        self.calls: list[PublishRequest] = []
+
+    def __call__(self, req: PublishRequest) -> PullRequest:
+        self.calls.append(req)
+        if isinstance(self.outcome, BaseException):
+            raise self.outcome
+        return PullRequest(url="https://github.com/acme/infra/pull/7", number=7, branch=req.branch)
+
+
+def new_run(engine, prompt="a bucket", repo="acme/infra", project_name="p", **values) -> uuid.UUID:
     """A committed run in its own project (one active run per project)."""
     with engine.begin() as conn:
         user_id = conn.execute(User.__table__.insert().values(name="u").returning(User.id)).scalar_one()
         project_id = conn.execute(
-            Project.__table__.insert().values(user_id=user_id, name="p").returning(Project.id)
+            Project.__table__.insert().values(user_id=user_id, name=project_name, github_repo=repo)
+            .returning(Project.id)
         ).scalar_one()
         return conn.execute(
             runs.insert().values(project_id=project_id, prompt=prompt, **values).returning(runs.c.id)
@@ -105,6 +121,7 @@ def count(engine, table, run_id):
 def make_worker(engine, **kw) -> Worker:
     kw.setdefault("sandbox", FakeSandbox())
     kw.setdefault("parse", parse_stub)
+    kw.setdefault("publish", FakePublisher())
     return Worker(engine, worker_id=kw.pop("worker_id", f"test-{uuid.uuid4().hex[:6]}"), **kw)
 
 
@@ -978,19 +995,128 @@ def test_failures_are_not_cached(committed_engine):
     assert len(estimate.calls) == 1 and get_run(eng, second).cost_source == "infracost"
 
 
-# --- Task 16: PUBLISHING placeholder and its safe exits ---------------------------------
+# --- PUBLISHING (Task 17) and its safe exits ---------------------------------------------
 
 
-def test_placeholder_publisher_sends_publishing_back_to_ready(committed_engine):
+def publishing_run(engine, approval_attempt=1, **kw) -> uuid.UUID:
+    """An approved run in PUBLISHING with one rendered attempt."""
+    approval = None if approval_attempt is None else {"attempt": approval_attempt, "findings": [
+        {"tool": "checkov", "check_id": "CKV_X", "resource": "aws_s3_bucket.assets", "severity": "low",
+         "message": "m", "reason": "reviewed"}]}
+    run_id = new_run(engine, prompt="@octocat a bucket", status="PUBLISHING", spec=DEMO_SPEC,
+                     attempt_count=1, accepted_findings=approval, **kw)
+    with engine.begin() as conn:
+        conn.execute(attempts.insert().values(run_id=run_id, attempt_no=1, spec=DEMO_SPEC, spec_hash="h"))
+        for path, content in render(InfraSpec.model_validate(DEMO_SPEC)).items():
+            conn.execute(artifacts.insert().values(run_id=run_id, attempt_no=1, path=path, content=content,
+                                                   sha256="x"))
+    return run_id
+
+
+def project_id_of(engine, run_id):
+    with engine.connect() as conn:
+        return conn.scalar(select(runs.c.project_id).where(runs.c.id == run_id))
+
+
+def test_publishing_success_stores_the_pr_and_ends_published(committed_engine):
     eng = committed_engine
-    run_id = new_run(eng, status="PUBLISHING", spec=DEMO_SPEC)
-    assert make_worker(eng).run_once()
+    run_id = publishing_run(eng, project_name="Shop Data!")
+    pub = FakePublisher()
+    assert make_worker(eng, publish=pub).run_once()
     run = get_run(eng, run_id)
-    assert run.status == "READY" and run.locked_by is None and run.heartbeat_at is None
-    assert run.error == {"state": "PUBLISHING", "class": "publish_unavailable",
-                         "message": "Publishing to GitHub isn't available yet"}
-    assert status_events(eng, run_id) == [("publish_unavailable",), ("PUBLISHING", "READY")]
+    assert run.status == "PUBLISHED" and run.error is None and run.locked_by is None
+    assert (run.pr_url, run.pr_number) == ("https://github.com/acme/infra/pull/7", 7)
+    assert run.branch == f"infrapilot/run-{run_id.hex[:12]}"
+    assert status_events(eng, run_id) == [("published",), ("PUBLISHING", "PUBLISHED")]
+    with eng.connect() as conn:
+        payload = conn.scalar(select(events.c.payload).where(events.c.run_id == run_id,
+                                                             events.c.type == "published"))
+    assert payload == {"url": run.pr_url, "number": 7, "branch": run.branch}
+
+    [req] = pub.calls
+    folder = f"infra/shop-data-{project_id_of(eng, run_id)}"
+    assert (req.repo, req.folder, req.branch) == ("acme/infra", folder, run.branch)
+    stored = render(InfraSpec.model_validate(DEMO_SPEC))
+    assert set(req.files) == {*stored, "README.md"}
+    assert all(req.files[p] == c for p, c in stored.items())  # the stored files, unchanged
+    assert "Validated and policy-checked, not deployed" in req.files["README.md"]
+    assert "` reviewed `" in req.body and "@octocat" in req.body  # the prompt, inside a code fence
+    # Title and commit message: fixed text, the slug and the run id only.
+    assert req.title == f"InfraPilot: {folder} (run {str(run_id)[:8]})"
+    assert req.message.startswith(req.title) and str(run_id) in req.message
+    assert "@" not in req.title + req.message and "!" not in req.title
+    assert make_worker(eng).claim() is None  # PUBLISHED is terminal
+
+
+@pytest.mark.parametrize("cls,message", [
+    ("github_auth", "GitHub rejected the token (401): check GITHUB_TOKEN"),
+    ("github_not_configured", "GitHub token not configured"),
+    ("github_unavailable", "GitHub error 503 (read the repository); try approving again later"),
+])
+def test_publishing_failure_returns_to_ready_with_the_error(committed_engine, cls, message):
+    eng = committed_engine
+    run_id = publishing_run(eng)
+    assert make_worker(eng, publish=FakePublisher(PublishError(cls, message))).run_once()
+    run = get_run(eng, run_id)
+    assert run.status == "READY" and run.locked_by is None and run.pr_url is None
+    assert run.error == {"state": "PUBLISHING", "class": cls, "message": message}
+    assert run.accepted_findings is not None  # kept, so the user can approve again
+    assert status_events(eng, run_id) == [("publish_failed",), ("PUBLISHING", "READY")]
     assert make_worker(eng).claim() is None  # READY is never claimed
+
+
+@pytest.mark.parametrize("approval_attempt", [None, 0, 2], ids=["never", "older", "newer"])
+def test_publishing_refuses_without_an_approval_of_the_latest_attempt(committed_engine, approval_attempt):
+    eng = committed_engine
+    run_id = publishing_run(eng, approval_attempt=approval_attempt)
+    pub = FakePublisher()
+    assert make_worker(eng, publish=pub).run_once()
+    run = get_run(eng, run_id)
+    assert run.status == "READY" and run.error["class"] == "not_approved" and pub.calls == []
+
+
+def test_publishing_refuses_an_unreadable_approval(committed_engine):
+    eng = committed_engine
+    run_id = publishing_run(eng)
+    set_run(eng, run_id, accepted_findings={"attempt": 1, "findings": [{"oops": True}]})
+    pub = FakePublisher()
+    assert make_worker(eng, publish=pub).run_once()
+    assert get_run(eng, run_id).error["class"] == "not_approved" and pub.calls == []
+
+
+def test_publishing_without_a_repository_never_calls_the_publisher(committed_engine):
+    eng = committed_engine
+    run_id = publishing_run(eng, repo=None)
+    pub = FakePublisher()
+    assert make_worker(eng, publish=pub).run_once()
+    run = get_run(eng, run_id)
+    assert run.status == "READY" and run.error["class"] == "no_github_repo" and pub.calls == []
+
+
+def test_publishing_rerun_after_a_crash_before_commit_publishes_once(committed_engine):
+    """The worker dies after GitHub answered but before PUBLISHED was committed:
+    nothing was written, so recovery runs PUBLISHING again with the same request."""
+    eng = committed_engine
+    run_id = publishing_run(eng)
+    pub = FakePublisher()
+
+    class Crash(Exception):
+        pass
+
+    def crash_on_commit(*a, **kw):
+        raise Crash()
+
+    w = make_worker(eng, publish=pub)
+    original = w._commit
+    w._commit = crash_on_commit
+    with pytest.raises(Crash):
+        w.run_once()
+    assert get_run(eng, run_id).status == "PUBLISHING" and status_events(eng, run_id) == []
+    w._commit = original
+    set_run(eng, run_id, heartbeat_at=func.now() - text("interval '10 minutes'"))  # gone stale
+    assert make_worker(eng, publish=pub).run_once()
+    assert get_run(eng, run_id).status == "PUBLISHED"
+    assert len(pub.calls) == 2 and pub.calls[0] == pub.calls[1]  # same branch, folder and files
 
 
 def test_a_bug_in_publishing_returns_to_ready_not_failed(committed_engine, monkeypatch):

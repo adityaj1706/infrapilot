@@ -14,6 +14,7 @@ import {
   type Reasons, approvalState, blockersOf, effectiveReasons, explainApproveError, toAcceptances,
 } from "../lib/approval";
 import { type FindingGroups, groupFindings, tabLabel } from "../lib/findingGroups";
+import { prLink, publishProblem } from "../lib/publish";
 import { formatElapsed, isCancelable, isSettled } from "../lib/status";
 import { useRunEvents } from "../lib/useRunEvents";
 
@@ -54,6 +55,21 @@ function CancelButton({ run }: { run: RunOut }) {
   );
 }
 
+/** Footer after publishing: the pull request link. */
+function PublishedBar({ run }: { run: RunOut }) {
+  const pr = prLink(run);
+  if (!pr) return null;
+  return (
+    <footer className="sticky bottom-0 rounded border border-emerald-300 bg-emerald-50 p-3 text-sm text-emerald-950 shadow">
+      Pull request opened:{" "}
+      <a className="font-medium underline" href={pr.url} target="_blank" rel="noreferrer noopener">
+        #{pr.number}
+      </a>{" "}
+      on branch <code className="font-mono">{pr.branch}</code>
+    </footer>
+  );
+}
+
 /** Footer: "Create pull request", enabled only in READY with a reason for every blocker. */
 function ApproveBar({ run, groups, reasons, onApproved }: {
   run: RunOut; groups: FindingGroups | undefined; reasons: Reasons; onApproved: () => void;
@@ -68,13 +84,20 @@ function ApproveBar({ run, groups, reasons, onApproved }: {
   if (run.status !== "READY" && run.status !== "PUBLISHING") return null;
   const state = approvalState(run.status, blockers, reasons);
   const problem = approve.error ? explainApproveError(approve.error) : null;
-  const unavailable = run.status === "READY" && run.error?.class === "publish_unavailable";
+  const bounced = publishProblem(run);
   return (
     <footer className="sticky bottom-0 space-y-2 rounded border border-slate-300 bg-white p-3 shadow">
-      {unavailable && (
-        <p className="rounded bg-amber-50 p-2 text-sm text-amber-900">
-          The pull request was not created: {String(run.error?.message ?? "publishing failed")}. Your reasons are kept.
-        </p>
+      {bounced && (
+        <div className="rounded bg-amber-50 p-2 text-sm text-amber-900" role="status">
+          <p>The pull request was not created. {bounced.message} Your reasons are kept.</p>
+          {bounced.detail && (
+            // Collapsed by default; React renders the text as plain text (never HTML).
+            <details className="mt-1 text-xs text-amber-800">
+              <summary className="cursor-pointer select-none">Details</summary>
+              <p className="mt-1 whitespace-pre-wrap break-words font-mono">{bounced.detail}</p>
+            </details>
+          )}
+        </div>
       )}
       {problem && (
         <div className="rounded bg-red-50 p-2 text-sm text-red-900" role="alert">
@@ -198,6 +221,7 @@ function RunView({ runId }: { runId: string }) {
           </div>
           {/* The SSE stream ended at READY: open a new one to follow PUBLISHING. */}
           <ApproveBar run={r} groups={reviewGroups} reasons={reasons} onApproved={retry} />
+          <PublishedBar run={r} />
         </main>
       </div>
     </div>

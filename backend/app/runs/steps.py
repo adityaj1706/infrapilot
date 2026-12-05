@@ -29,6 +29,13 @@ from app.findings.models import Finding
 from app.findings.normalise import NormaliseError, findings_from_result
 from app.findings.repair import auto_fixable, mark_stopped, plan_repair, stop_reason
 from app.findings.rules import classify_for_spec
+from app.integrations.github import (
+    PublishError,
+    PublishFn,
+    PublishRequest,
+    branch_name,
+    project_folder,
+)
 from app.integrations.infracost import (
     INFRACOST_VERSION,
     CostEstimate,
@@ -36,7 +43,10 @@ from app.integrations.infracost import (
     InfracostError,
     files_hash,
 )
-from app.models.tables import Artifact, Run, RunAttempt, RunEvent
+from app.models.tables import Artifact, Project, Run, RunAttempt, RunEvent
+from app.runs.approval import Approval
+from app.runs.pr_description import PublishRun, build_pr_description
+from app.runs.readme import render_readme
 from app.runs.states import MAX_REPAIR_ATTEMPTS, RunStatus
 from app.sandbox import outcome as sandbox_outcome
 from app.sandbox.runner import SandboxError, SandboxResult
@@ -52,6 +62,7 @@ runs = Run.__table__
 events = RunEvent.__table__
 attempts = RunAttempt.__table__
 artifacts = Artifact.__table__
+projects = Project.__table__
 
 MAX_ERROR_MESSAGE = 2000
 
@@ -102,6 +113,8 @@ class StepContext:
     sandbox: SandboxFn
     sandbox_timeout_s: int
     estimate: EstimateFn | None = None
+    # The Worker requires it; None only in unit tests that never reach PUBLISHING.
+    publish: PublishFn | None = None
     clock: Callable[[], float] = time.monotonic  # for duration_ms only
 
 
@@ -387,21 +400,67 @@ def estimating(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
     return Outcome(S.READY, write)
 
 
-PUBLISH_UNAVAILABLE = "Publishing to GitHub isn't available yet"
+def _publish_failed(run_id: uuid.UUID, cls: str, message: str) -> Outcome:
+    """Back to READY with the error shown; the stored acceptances stay, so the
+    user can fix the cause (token, repository) and approve again."""
+    def write(c: Connection) -> None:
+        c.execute(plain_insert(events).values(run_id=run_id, type="publish_failed",
+                                              payload={"class": cls, "message": message}))
+
+    return Outcome(S.READY, write, error(S.PUBLISHING, cls, message))
 
 
 def publishing(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
-    """PLACEHOLDER, replaced by the GitHub publisher in Task 17.
+    """One commit on the run's branch and a pull request (app.integrations.github).
 
-    Without a PUBLISHING handler an approved run would stay PUBLISHING (active)
-    forever and block its project. This sends it back to READY, a legal move,
-    with a clear error; the stored acceptances stay, so it can be approved again.
+    Safe to rerun after a crash: the publisher reuses the branch, skips the
+    commit when the branch already holds the same files, and reuses the open
+    PR. The PR fields are written in the same transaction as PUBLISHED.
     """
-    def write(c: Connection) -> None:
-        c.execute(plain_insert(events).values(run_id=run.id, type="publish_unavailable",
-                                              payload={"message": PUBLISH_UNAVAILABLE}))
+    if ctx.publish is None:
+        raise RuntimeError("no publisher configured")
+    with engine.connect() as conn:
+        row = conn.execute(
+            select(runs.c.cost, runs.c.accepted_findings, projects.c.id.label("project_id"),
+                   projects.c.name.label("project_name"), projects.c.github_repo)
+            .join(projects, projects.c.id == runs.c.project_id).where(runs.c.id == run.id)
+        ).one()
+    if not row.github_repo:  # the API refuses to approve then; checked again here
+        return _publish_failed(run.id, "no_github_repo", "This project has no GitHub repository")
+    # NULL, unreadable or for another attempt means "not approved" (pr_description.PublishRun).
+    try:
+        approval = Approval.model_validate(row.accepted_findings)
+    except ValidationError:
+        approval = None
+    if approval is None or approval.attempt != run.attempt_count or run.spec is None:
+        return _publish_failed(run.id, "not_approved",
+                               "The approval does not match the latest attempt; approve again")
 
-    return Outcome(S.READY, write, error(S.PUBLISHING, "publish_unavailable", PUBLISH_UNAVAILABLE))
+    pr_run = PublishRun(id=str(run.id), prompt=run.prompt, spec=run.spec, approval=approval, cost=row.cost)
+    folder = project_folder(row.project_name, row.project_id)
+    files = {**_stored_files(engine, run),
+             "README.md": render_readme(pr_run, folder=folder, project_name=row.project_name)}
+    # Only fixed text, the slug ([a-z0-9-]) and the run id: no user text that
+    # GitHub could turn into a mention or a link in a title or commit message.
+    title = f"InfraPilot: {folder} (run {str(run.id)[:8]})"
+    req = PublishRequest(
+        repo=row.github_repo, branch=branch_name(str(run.id)), folder=folder, files=files,
+        title=title, message=f"{title}\n\nGenerated by InfraPilot from run {run.id}.",
+        body=build_pr_description(pr_run),
+    )
+    try:
+        pr = ctx.publish(req)
+    except PublishError as exc:
+        log.warning("publish failed: %s", exc.cls, extra={"run_id": run.id, "status": S.PUBLISHING,
+                                                          "error_class": exc.cls})
+        return _publish_failed(run.id, exc.cls, exc.message)
+
+    def write(c: Connection) -> None:
+        _set_run(c, run.id, pr_url=pr.url, pr_number=pr.number, branch=pr.branch, error=None)
+        c.execute(plain_insert(events).values(run_id=run.id, type="published", payload={
+            "url": pr.url, "number": pr.number, "branch": pr.branch}))
+
+    return Outcome(S.PUBLISHED, write)
 
 
 Handler = Callable[[StepContext, Engine, RunView], Outcome]
@@ -412,5 +471,5 @@ HANDLERS: dict[RunStatus, Handler] = {
     S.VALIDATING: validating,
     S.REPAIRING: repairing,
     S.ESTIMATING: estimating,
-    S.PUBLISHING: publishing,  # placeholder until Task 17
+    S.PUBLISHING: publishing,
 }

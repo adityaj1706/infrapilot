@@ -107,6 +107,8 @@ export function explainApproveError(err: unknown): ApproveProblem {
         items: [],
         activeRunId: typeof d.active_run_id === "string" ? d.active_run_id : null,
       };
+    case "no_github_repo":
+      return { ...none, message: "This project has no GitHub repository, so there is nowhere to open the pull request. Create a project with a repository (owner/name) and run the request there." };
     case "not_ready":
       return { ...none, message: `This run is ${typeof d.status === "string" ? d.status : "no longer READY"}, so it cannot be approved now.` };
     case "validation_error":

@@ -59,7 +59,8 @@ async function request<T>(path: string, init: { method?: string; body?: unknown;
 
 export const api = {
   listProjects: () => request<ProjectWithLastRun[]>("/projects"),
-  createProject: (name: string) => request<ProjectOut>("/projects", { method: "POST", body: { name } }),
+  createProject: (name: string, githubRepo: string | null) =>
+    request<ProjectOut>("/projects", { method: "POST", body: { name, github_repo: githubRepo } }),
   submitRun: (projectId: number, prompt: string, idempotencyKey: string) =>
     request<RunAccepted>(`/projects/${projectId}/runs`, {
       method: "POST",
