@@ -111,6 +111,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/runs/{run_id}/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Approve Run
+         * @description Accept every open finding with a reason and start publishing.
+         */
+        post: operations["approve_run_api_runs__run_id__approve_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/runs/{run_id}/events": {
         parameters: {
             query?: never;
@@ -132,6 +152,34 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** AcceptanceIn */
+        AcceptanceIn: {
+            /** Check Id */
+            check_id: string;
+            /** Resource */
+            resource: string;
+            /** Reason */
+            reason: string;
+        };
+        /**
+         * AcceptedFinding
+         * @description One accepted blocker as stored on the run: a snapshot taken at approval,
+         *     so the PR description needs nothing but the run row.
+         */
+        AcceptedFinding: {
+            /** Tool */
+            tool: string;
+            /** Check Id */
+            check_id: string;
+            /** Resource */
+            resource: string;
+            /** Severity */
+            severity: string;
+            /** Message */
+            message: string;
+            /** Reason */
+            reason: string;
+        };
         /**
          * AppliedPatch
          * @description A repair patch that changed the spec (from `run_attempts.patches`).
@@ -152,6 +200,25 @@ export interface components {
             by: "rule" | "llm";
             /** Finding */
             finding: string | null;
+        };
+        /**
+         * Approval
+         * @description `runs.accepted_findings`: what the user accepted, for which attempt.
+         */
+        Approval: {
+            /** Attempt */
+            attempt: number;
+            /** Findings */
+            findings?: components["schemas"]["AcceptedFinding"][];
+        };
+        /** ApproveRequest */
+        ApproveRequest: {
+            /** Accepted Findings */
+            accepted_findings?: components["schemas"]["AcceptanceIn"][];
+        };
+        /** ApproveResult */
+        ApproveResult: {
+            status: components["schemas"]["RunStatus"];
         };
         /** AttemptSummary */
         AttemptSummary: {
@@ -456,6 +523,7 @@ export interface components {
             } | null;
             /** Cancel Requested */
             cancel_requested: boolean;
+            accepted_findings: components["schemas"]["Approval"] | null;
             /** Pr */
             pr?: null;
             /**
@@ -765,6 +833,50 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CancelResult"];
+                };
+            };
+            /** @description Client Error */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Server Error */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    approve_run_api_runs__run_id__approve_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApproveRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApproveResult"];
                 };
             };
             /** @description Client Error */

@@ -8,6 +8,8 @@ export type RunOut = Schemas["RunOut"];
 export type RunFiles = Schemas["RunFiles"];
 export type RunFindings = Schemas["RunFindings"];
 export type CancelResult = Schemas["CancelResult"];
+export type ApproveResult = Schemas["ApproveResult"];
+export type AcceptanceIn = Schemas["AcceptanceIn"];
 type ErrorBody = Schemas["ErrorBody"];
 
 export const API_BASE = (import.meta.env.VITE_API_BASE || "http://127.0.0.1:8000/api").replace(/\/+$/, "");
@@ -70,5 +72,10 @@ export const api = {
   getFindings: (runId: string, attempt?: number) =>
     request<RunFindings>(`/runs/${encodeURIComponent(runId)}/findings${attempt ? `?attempt=${attempt}` : ""}`),
   cancelRun: (runId: string) => request<CancelResult>(`/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }),
+  approveRun: (runId: string, accepted: AcceptanceIn[]) =>
+    request<ApproveResult>(`/runs/${encodeURIComponent(runId)}/approve`, {
+      method: "POST",
+      body: { accepted_findings: accepted },
+    }),
   eventsUrl: (runId: string) => `${API_BASE}/runs/${encodeURIComponent(runId)}/events`,
 };
