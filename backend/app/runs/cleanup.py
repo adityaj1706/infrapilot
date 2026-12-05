@@ -72,6 +72,11 @@ def removal_reason(
 
     `run` is the database row for the container's run id, None if there is none.
     """
+    # Clocks. `now` is the database's now(). The heartbeat rule compares it with
+    # heartbeat_at, which the database also wrote, so it uses one clock only (the
+    # same comparison as the worker's claim). Only the unknown-run rule mixes
+    # clocks: Docker's creation time against the database's now(). Any skew between
+    # them is seconds, irrelevant next to a 1-hour grace period.
     if container_run_id(labels) is None:
         return None
     if run is None:

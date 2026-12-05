@@ -231,13 +231,16 @@ at runtime.)
   labelled `infrapilot.infracost=1` and `infrapilot.run_id`. Its only
   environment variable from the worker is `INFRACOST_API_KEY`: no AWS, LLM or
   GitHub keys. Files go in and the JSON report comes out through the Docker
-  archive API. **Known gap: its root filesystem is writable** (one file is
-  capped at 10 MB, total disk use is not). The sandbox's read-only root needs
-  something in the container to unpack the tar from stdin into a tmpfs; this
-  image is distroless, with no shell or Python, only the `infracost` binary as
-  the entrypoint, and the archive API cannot write into a read-only container.
-  Closing it means adding a pinned helper binary to the image. The risk is
-  lower than the sandbox's: it runs no provider plugins. The key is never logged or stored, but it is in the
+  archive API. **Security-boundary gap: its root filesystem is writable.**
+  This is the one container with outbound network access and a secret (the
+  Infracost key), and it is not read-only: a compromised CLI could write
+  anywhere in its filesystem (one file is capped at 10 MB, total disk use is
+  not). Why it is deferred: the sandbox's read-only root needs something in the
+  container to unpack the tar from stdin into a tmpfs; this image is
+  distroless, with no shell or Python, only the `infracost` binary as the
+  entrypoint, and the archive API cannot write into a read-only container.
+  Closing it means adding a pinned helper binary to the image. It runs no
+  provider plugins, only the pinned, hash-checked CLI. The key is never logged or stored, but it is in the
   container's configuration, so anyone who can run `docker inspect` on the
   host can read it. **Run the worker only on a host where Docker access is
   trusted** (it is root-equivalent anyway, blueprint section 7).
@@ -276,6 +279,14 @@ at runtime.)
   byte-identical and priced by the same CLI version.
 - Variables without defaults (container image) stay unset: v0.10 ignores
   them and no price depends on them.
+
+## Upgrade notes
+
+- **Docker SDK (`docker` for Python) is pinned to `>=7.2,<8`** (tested with
+  7.2.0). The sandbox's stdin/stdout transfer relies on how the SDK exposes
+  the attach socket (`SocketIO._sock`) and on its close behaviour (the HTTP
+  response must be closed before the socket). Before allowing a new major
+  version, re-run `make test-integration` and `make test-acceptance`.
 
 ## What this does not do
 
