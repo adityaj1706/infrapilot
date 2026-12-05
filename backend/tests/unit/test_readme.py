@@ -27,7 +27,9 @@ def test_content_sections():
         # the static-validation limits
         "Validated and policy-checked, not deployed", "Nobody ran `terraform plan` or `apply`",
         # the folder, keyed on the project
-        f"`{FOLDER}/` belongs to this InfraPilot project", "`backend.tf`", "never changed or deleted",
+        f"`{FOLDER}/` belongs to this InfraPilot project", "`backend.tf`",
+        "InfraPilot manages the generated files directly in this folder; other files and\n"
+        "subfolders are never changed or deleted.",
     ]:
         assert expected in md, expected
 

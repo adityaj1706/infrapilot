@@ -16,10 +16,11 @@ name and id, so every run of the project proposes changes to this one folder
 (the spec name is chosen by the model and may differ between runs), and two
 projects with the same name never share a folder. Nothing outside it is changed.
 
-InfraPilot owns only the files it generates here: the fixed `.tf` files,
-`service_<name>.tf` and this `README.md`. A later pull request may change or
-delete those. Any other file you add (for example `backend.tf` or
-`terraform.tfvars`) is never changed or deleted.
+InfraPilot manages the generated files directly in this folder; other files and
+subfolders are never changed or deleted. The generated files are the fixed `.tf`
+files, `service_<name>.tf` and this `README.md`; a later pull request may change or
+delete them. A file you add yourself, such as `backend.tf` or `terraform.tfvars`,
+stays as it is.
 
 ## Summary
 
