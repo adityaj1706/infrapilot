@@ -21,6 +21,7 @@ from sqlalchemy.exc import OperationalError
 from app.integrations.infracost import InfracostError, files_hash, parse_output
 from app.integrations.llm import FakeLLMClient, LLMTransientError
 from app.models.tables import Artifact, Project, Run, RunAttempt, RunEvent, User
+from app.runs import steps
 from app.runs.enqueue import enqueue
 from app.runs.states import RunStatus as S
 from app.runs.steps import DEMO_SPEC, StepContext, generating, parse_stub, validating
@@ -975,3 +976,51 @@ def test_failures_are_not_cached(committed_engine):
     estimate = FakeEstimate()
     make_worker(eng, estimate=estimate).run_once()
     assert len(estimate.calls) == 1 and get_run(eng, second).cost_source == "infracost"
+
+
+# --- Task 16: PUBLISHING placeholder and its safe exits ---------------------------------
+
+
+def test_placeholder_publisher_sends_publishing_back_to_ready(committed_engine):
+    eng = committed_engine
+    run_id = new_run(eng, status="PUBLISHING", spec=DEMO_SPEC)
+    assert make_worker(eng).run_once()
+    run = get_run(eng, run_id)
+    assert run.status == "READY" and run.locked_by is None and run.heartbeat_at is None
+    assert run.error == {"state": "PUBLISHING", "class": "publish_unavailable",
+                         "message": "Publishing to GitHub isn't available yet"}
+    assert status_events(eng, run_id) == [("publish_unavailable",), ("PUBLISHING", "READY")]
+    assert make_worker(eng).claim() is None  # READY is never claimed
+
+
+def test_a_bug_in_publishing_returns_to_ready_not_failed(committed_engine, monkeypatch):
+    # PUBLISHING -> FAILED is illegal; before Task 16 this path raised IllegalTransition
+    eng = committed_engine
+    run_id = new_run(eng, status="PUBLISHING")
+
+    def broken(ctx, engine, run):
+        raise KeyError("bug")
+
+    monkeypatch.setitem(steps.HANDLERS, S.PUBLISHING, broken)
+    assert make_worker(eng).run_once()
+    run = get_run(eng, run_id)
+    assert run.status == "READY"
+    assert run.error == {"state": "PUBLISHING", "class": "worker_error", "message": "KeyError: 'bug'"}
+
+
+def test_recovery_cap_in_publishing_returns_to_ready(committed_engine):
+    eng = committed_engine
+    run_id = new_run(eng, status="PUBLISHING", locked_by="dead",
+                     heartbeat_at=func.now() - text("interval '10 minutes'"))
+    w = make_worker(eng, max_recoveries=0)
+    assert w.claim() == Claimed(run_id, S.READY)
+    run = get_run(eng, run_id)
+    assert run.status == "READY" and run.error["class"] == "too_many_recoveries"
+
+
+def test_cancel_flag_is_ignored_in_publishing(committed_engine):
+    # PUBLISHING -> CANCELED is illegal; the API refuses the cancel, but a stray flag must not crash
+    eng = committed_engine
+    run_id = new_run(eng, status="PUBLISHING", cancel_requested=True)
+    assert make_worker(eng).run_once()
+    assert get_run(eng, run_id).status == "READY"

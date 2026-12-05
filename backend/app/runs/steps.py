@@ -387,6 +387,23 @@ def estimating(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
     return Outcome(S.READY, write)
 
 
+PUBLISH_UNAVAILABLE = "Publishing to GitHub isn't available yet"
+
+
+def publishing(ctx: StepContext, engine: Engine, run: RunView) -> Outcome:
+    """PLACEHOLDER, replaced by the GitHub publisher in Task 17.
+
+    Without a PUBLISHING handler an approved run would stay PUBLISHING (active)
+    forever and block its project. This sends it back to READY, a legal move,
+    with a clear error; the stored acceptances stay, so it can be approved again.
+    """
+    def write(c: Connection) -> None:
+        c.execute(plain_insert(events).values(run_id=run.id, type="publish_unavailable",
+                                              payload={"message": PUBLISH_UNAVAILABLE}))
+
+    return Outcome(S.READY, write, error(S.PUBLISHING, "publish_unavailable", PUBLISH_UNAVAILABLE))
+
+
 Handler = Callable[[StepContext, Engine, RunView], Outcome]
 
 HANDLERS: dict[RunStatus, Handler] = {
@@ -395,4 +412,5 @@ HANDLERS: dict[RunStatus, Handler] = {
     S.VALIDATING: validating,
     S.REPAIRING: repairing,
     S.ESTIMATING: estimating,
+    S.PUBLISHING: publishing,  # placeholder until Task 17
 }

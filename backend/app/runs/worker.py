@@ -19,6 +19,8 @@ PARSING calls the LLM chosen by LLM_PROVIDER (see app.integrations.llm). With
 LLM_PROVIDER=gemini and no LLM_API_KEY the worker refuses to start.
 ESTIMATING runs Infracost when INFRACOST_API_KEY is set; without it every run
 records "Cost unavailable" and still reaches READY.
+PUBLISHING is a placeholder (steps.publishing) until Task 17: it sends an
+approved run back to READY with "Publishing to GitHub isn't available yet".
 """
 from __future__ import annotations
 
@@ -40,7 +42,7 @@ from app.core.settings import Settings, get_settings
 from app.integrations.infracost import run_infracost
 from app.integrations.llm import LLMConfigError, make_clients
 from app.models.tables import Run, RunEvent
-from app.runs.states import RunStatus, assert_transition
+from app.runs.states import RunStatus, assert_transition, can_transition
 from app.runs.steps import (
     HANDLERS,
     EstimateFn,
@@ -60,8 +62,7 @@ S = RunStatus
 runs = Run.__table__
 events = RunEvent.__table__
 
-# QUEUED plus every state with a handler. PUBLISHING is added when its task
-# exists; until then this worker never touches a run in that state.
+# QUEUED plus every state with a handler (PUBLISHING included).
 CLAIMABLE: frozenset[RunStatus] = frozenset({S.QUEUED, *HANDLERS})
 
 # The only error classes allowed to move ESTIMATING to FAILED (see states.py).
@@ -71,6 +72,12 @@ DEFAULT_STALE_AFTER_S = 180.0
 DEFAULT_HEARTBEAT_S = 10.0
 DEFAULT_IDLE_S = 1.0
 DEFAULT_MAX_RECOVERIES = 3
+
+
+def failure_target(status: RunStatus) -> RunStatus:
+    """Where a system error sends a run: FAILED, except from PUBLISHING, which
+    cannot fail (states.py) and goes back to READY with the error shown."""
+    return S.FAILED if can_transition(status, S.FAILED) else S.READY
 
 
 class LeaseLost(Exception):
@@ -224,8 +231,9 @@ class Worker:
                 if done >= self.max_recoveries:
                     err = error(status, "too_many_recoveries",
                                 f"run was recovered {done} times and went stale again")
-                    self._set_status(conn, row.id, status, S.FAILED, err)
-                    return Claimed(row.id, S.FAILED)
+                    target = failure_target(status)
+                    self._set_status(conn, row.id, status, target, err)
+                    return Claimed(row.id, target)
                 conn.execute(insert(events).values(run_id=row.id, type="recovered", payload={
                     "status": status.value, "previous_worker": row.locked_by, "worker": self.id,
                     "recovery": done + 1,
@@ -252,7 +260,8 @@ class Worker:
     def _cancel_if_requested(self, run_id: uuid.UUID, status: RunStatus) -> bool:
         with self.engine.begin() as conn:
             row = self._lock(conn, run_id, status)
-            if row.cancel_requested:
+            # PUBLISHING cannot be canceled (the API refuses; states.py forbids it).
+            if row.cancel_requested and can_transition(status, S.CANCELED):
                 self._set_status(conn, run_id, status, S.CANCELED)
                 return True
         return False
@@ -263,7 +272,7 @@ class Worker:
             row = self._lock(conn, run_id, src)
             # Re-checked under the row lock: a cancel that arrived while the step
             # ran wins, and the step's results are discarded.
-            if row.cancel_requested:
+            if row.cancel_requested and can_transition(src, S.CANCELED):
                 self._set_status(conn, run_id, src, S.CANCELED)
                 return S.CANCELED
             if outcome.write is not None:
@@ -279,7 +288,8 @@ class Worker:
             raise  # a database problem: leave the run to go stale and be recovered
         except Exception as exc:
             log.exception("step failed", extra={"run_id": run_id, "status": status})
-            return Outcome(S.FAILED, error=error(status, "worker_error", f"{type(exc).__name__}: {exc}"))
+            return Outcome(failure_target(status),
+                           error=error(status, "worker_error", f"{type(exc).__name__}: {exc}"))
 
     def process(self, claimed: Claimed) -> None:
         run_id, status = claimed.run_id, claimed.status
