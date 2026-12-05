@@ -4,6 +4,7 @@ import json
 import logging
 import threading
 import time
+from datetime import timedelta
 
 import pytest
 
@@ -70,12 +71,22 @@ def test_findings_alone_are_not_a_failure():
         (passing(checkov=step("checkov", 0, "not json")), "sandbox_error"),
         (passing(checkov=step("checkov", 1, CHECKOV_OK, timed_out=True)), "sandbox_error"),
         (passing(checkov=None), "sandbox_error"),
+        (passing().model_copy(update={"disk_full": True}), "sandbox_disk_full"),
+        # A tool that failed because the area filled up is not our template bug.
+        (result(step("fmt"), step("init", 1)).model_copy(update={"disk_full": True}), "sandbox_disk_full"),
+        (result(step("unpack", 1)), "sandbox_error"),
     ],
     ids=["fmt", "validate", "init-missing", "run-timeout", "step-timeout", "oom", "checkov-crash",
-         "checkov-garbage", "checkov-timeout", "checkov-missing"],
+         "checkov-garbage", "checkov-timeout", "checkov-missing", "disk-full", "disk-full-init-failed",
+         "unpack-failed"],
 )
 def test_failure_classes(res, cls):
     assert failure(res)[0] == cls
+
+
+def test_disk_full_message_names_the_areas_and_sizes():
+    msg = failure(passing().model_copy(update={"disk_full": True}))[1]
+    assert msg == "the sandbox ran out of writable space (/work 32 MiB, /tmp 32 MiB) and stopped"
 
 
 # --- labels -------------------------------------------------------------------------
@@ -219,11 +230,18 @@ def test_cli_flags_reach_the_worker(monkeypatch):
 
     monkeypatch.setattr(worker_mod, "make_estimate", lambda settings: estimate)
     monkeypatch.setattr(worker_mod, "make_publish", lambda settings: no_publish)
-    monkeypatch.setattr("app.core.db.make_engine", lambda: FakeEngine())
+    engine = FakeEngine()
+    monkeypatch.setattr("app.core.db.make_engine", lambda: engine)
     assert worker_mod.main(["--stale-after", "3", "--heartbeat", "1", "--idle", "0.5",
-                            "--max-recoveries", "2"]) == 0
+                            "--max-recoveries", "2", "--cleanup-every", "60",
+                            "--orphan-max-age", "900"]) == 0
+    sweep = seen.pop("cleanup")
     assert seen == {"parse": parse, "estimate": estimate, "publish": no_publish, "stale_after_s": 3.0,
-                    "heartbeat_s": 1.0, "idle_s": 0.5, "max_recoveries": 2}
+                    "heartbeat_s": 1.0, "idle_s": 0.5, "max_recoveries": 2, "cleanup_interval_s": 60.0}
+    # The sweep uses the worker's own stale threshold, so it never removes a
+    # container whose run this worker's claim would still consider held.
+    assert sweep.func is worker_mod.container_cleanup.sweep and sweep.args == (engine,)
+    assert sweep.keywords == {"stale_after": timedelta(seconds=3), "unknown_max_age": timedelta(seconds=900)}
 
 
 def test_publisher_is_a_required_worker_argument():
