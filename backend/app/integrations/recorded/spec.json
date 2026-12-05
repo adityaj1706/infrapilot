@@ -1,0 +1,36 @@
+{
+  "name": "orders",
+  "network": {
+    "nat_gateway": "none"
+  },
+  "databases": [
+    {
+      "name": "orders",
+      "engine": "postgres",
+      "engine_version": "16",
+      "instance_class": "db.t4g.small",
+      "storage_gb": 50
+    }
+  ],
+  "buckets": [
+    {
+      "name": "release-artifacts",
+      "public_read": false
+    }
+  ],
+  "explicit": [
+    "/buckets/0/name",
+    "/buckets/0/public_read",
+    "/databases/0/name",
+    "/databases/0/engine",
+    "/databases/0/engine_version",
+    "/databases/0/instance_class",
+    "/databases/0/storage_gb"
+  ],
+  "assumptions": [
+    "Project name not stated; used orders",
+    "Region not stated; used us-east-1",
+    "Environment not stated; used dev"
+  ],
+  "unsupported": []
+}

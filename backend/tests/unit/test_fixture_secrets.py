@@ -9,9 +9,11 @@ from pathlib import Path
 
 import pytest
 
-FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
+BACKEND = Path(__file__).resolve().parents[2]
+FIXTURES = BACKEND / "tests" / "fixtures"
+RECORDED = BACKEND / "app" / "integrations" / "recorded"  # replay mode's recordings
 INFRACOST_KEY = re.compile(r"ico-[A-Za-z0-9]{20,}")
-FILES = sorted(p for p in FIXTURES.rglob("*") if p.is_file())
+FILES = sorted(p for d in (FIXTURES, RECORDED) for p in d.rglob("*") if p.is_file())
 
 
 def key_like(text: str) -> list[str]:
@@ -21,9 +23,10 @@ def key_like(text: str) -> list[str]:
 
 def test_fixtures_exist():
     assert any(p.parent.name == "infracost" for p in FILES)
+    assert any(p.parent == RECORDED for p in FILES)
 
 
-@pytest.mark.parametrize("path", FILES, ids=[str(p.relative_to(FIXTURES)) for p in FILES])
+@pytest.mark.parametrize("path", FILES, ids=[str(p.relative_to(BACKEND)) for p in FILES])
 def test_fixture_has_no_infracost_key(path):
     assert key_like(path.read_text(errors="replace")) == []
 

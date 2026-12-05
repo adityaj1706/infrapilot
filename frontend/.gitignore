@@ -3,3 +3,5 @@ dist/
 openapi.json
 .env
 .env.local
+test-results/
+playwright-report/

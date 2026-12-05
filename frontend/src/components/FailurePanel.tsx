@@ -1,8 +1,34 @@
-import type { RunOut } from "../api/client";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "react-router";
+import { type RunOut, api } from "../api/client";
 
 function errorField(run: RunOut, key: string): string | null {
   const v = run.error?.[key];
   return typeof v === "string" ? v : null;
+}
+
+/** A new run with the same prompt, linked to this one (parent_run_id). */
+function RetryButton({ run }: { run: RunOut }) {
+  const queryClient = useQueryClient();
+  const navigate = useNavigate();
+  const retry = useMutation({
+    // A fresh key per click; the button is disabled while pending, so one click is one run.
+    mutationFn: () => api.submitRun(run.project_id, run.prompt, crypto.randomUUID(), run.id),
+    onSuccess: (r) => {
+      void queryClient.invalidateQueries({ queryKey: ["projects"] });
+      void navigate(`/runs/${r.run_id}`);
+    },
+  });
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-3">
+      <button type="button" onClick={() => retry.mutate()} disabled={retry.isPending}
+        className="rounded bg-red-800 px-3 py-1 text-sm font-medium text-white disabled:opacity-40">
+        {retry.isPending ? "Starting…" : "Retry"}
+      </button>
+      <span className="text-xs text-red-900">Starts a new run with the same request.</span>
+      {retry.error && <span className="text-sm text-red-700" role="alert">{retry.error.message}</span>}
+    </div>
+  );
 }
 
 /** REJECTED, FAILED and CANCELED each get a clear panel above the tabs. */
@@ -42,6 +68,7 @@ export function FailurePanel({ run }: { run: RunOut }) {
           )}
         </p>
         <p className="mt-1 whitespace-pre-wrap">{errorField(run, "message") ?? "The run failed without a message."}</p>
+        <RetryButton run={run} />
       </div>
     );
   }

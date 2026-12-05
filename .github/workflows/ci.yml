@@ -77,3 +77,58 @@ jobs:
       - run: npm run lint
       - run: npm test
       - run: npm run build
+
+  docker:
+    # The Docker tests and the Playwright test, on a native amd64 runner (the sandbox
+    # image is amd64-only; no emulation here). No secrets: the priced Infracost test
+    # skips without INFRACOST_API_KEY, the live LLM and GitHub tests are not selected,
+    # and the e2e worker runs in replay mode (recorded responses, fake pull request).
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16
+        # Throwaway credentials for a CI-only container, same as docker-compose.yml.
+        env:
+          POSTGRES_USER: infrapilot
+          POSTGRES_PASSWORD: infrapilot
+          POSTGRES_DB: infrapilot
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U infrapilot"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql+psycopg://infrapilot:infrapilot@localhost:5432/infrapilot
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: frontend/.nvmrc
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: make install
+      - name: Build the sandbox and cost images
+        run: make sandbox infracost
+      - run: make test-integration
+      - run: make test-acceptance
+      - name: Install Playwright's Chromium
+        working-directory: frontend
+        run: npm ci && npx playwright install --with-deps chromium
+      - run: make test-e2e
+      - name: Keep the e2e logs and traces
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-results
+          path: |
+            frontend/test-results/
+            frontend/playwright-report/
+          retention-days: 7

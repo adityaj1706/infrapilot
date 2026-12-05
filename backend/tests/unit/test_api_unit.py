@@ -43,6 +43,102 @@ def test_preflight_from_another_origin_is_refused(origin):
     assert "access-control-allow-origin" not in r.headers
 
 
+def test_preflight_allows_delete_from_an_allowed_origin():
+    headers = {**PREFLIGHT, "Access-Control-Request-Method": "DELETE"}
+    r = client().options("/api/projects/1", headers=headers)
+    assert r.status_code == 200
+    assert "DELETE" in {m.strip() for m in r.headers["access-control-allow-methods"].split(",")}
+
+
+def test_preflight_refuses_a_method_not_listed():
+    headers = {**PREFLIGHT, "Access-Control-Request-Method": "PUT"}
+    assert client().options("/api/projects/1", headers=headers).status_code == 400
+
+
+def test_cors_origins_setting_replaces_the_defaults(monkeypatch):
+    """The e2e API (CORS_ORIGINS=http://localhost:5174) allows that origin and no other."""
+    monkeypatch.setenv("CORS_ORIGINS", "http://localhost:5174")
+    c = TestClient(create_app())
+    ok = c.options("/api/projects/1/runs", headers={**PREFLIGHT, "Origin": "http://localhost:5174"})
+    assert ok.status_code == 200 and ok.headers["access-control-allow-origin"] == "http://localhost:5174"
+    dev = c.options("/api/projects/1/runs", headers=PREFLIGHT)  # the dev server's 5173
+    assert dev.status_code == 400 and "access-control-allow-origin" not in dev.headers
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("http://localhost:5174", ("http://localhost:5174",)),
+    (" http://a:1 , https://b.example ,", ("http://a:1", "https://b.example")),
+])
+def test_cors_origins_parse_a_comma_separated_list(monkeypatch, value, expected):
+    from app.core.settings import ApiSettings
+
+    monkeypatch.setenv("CORS_ORIGINS", value)
+    assert ApiSettings(_env_file=None).cors_origins == expected
+
+
+@pytest.mark.parametrize("origin", [
+    "http://localhost:5174", "https://app.example.com", "http://127.0.0.1", "https://example.com:443",
+    "http://[::1]:5174",  # IPv6 in brackets
+])
+def test_valid_origins_are_accepted(monkeypatch, origin):
+    from app.core.settings import ApiSettings, origin_problem
+
+    assert origin_problem(origin) is None
+    monkeypatch.setenv("CORS_ORIGINS", origin)
+    assert ApiSettings(_env_file=None).cors_origins == (origin,)
+
+
+@pytest.mark.parametrize("origin,why", [
+    ("http://localhost:5174/", "path"),  # a trailing slash is a path
+    ("http://localhost:5174/app", "path"),
+    ("http://localhost:5174?x=1", "query"),
+    ("http://localhost:5174?", "query"),
+    ("http://localhost:5174#top", "fragment"),
+    ("http://user:pw@localhost:5174", "user name or password"),
+    ("http://user@localhost:5174", "user name or password"),
+    ("localhost:5174", "scheme"),  # missing scheme (urlsplit reads "localhost" as one)
+    ("//localhost:5174", "scheme"),
+    ("ftp://localhost", "scheme"),
+    ("*", "scheme"),
+    ("http://", "host"),
+    ("http://local host", "spaces"),
+    ("http://localhost:", "port is empty"),
+    ("http://localhost:99999", "unreadable"),
+    ("http://localhost:abc", "unreadable"),
+    ("http://[::1", "unreadable"),
+])
+def test_anything_but_an_exact_origin_is_refused_with_the_reason(monkeypatch, origin, why):
+    from pydantic import ValidationError
+
+    from app.core.settings import ApiSettings, origin_problem
+
+    assert why in (origin_problem(origin) or "")
+    monkeypatch.setenv("CORS_ORIGINS", f"http://localhost:5173,{origin}")
+    with pytest.raises(ValidationError) as exc:
+        ApiSettings(_env_file=None)
+    assert f"CORS_ORIGINS: {origin!r} is not an origin" in str(exc.value) and why in str(exc.value)
+
+
+@pytest.mark.parametrize("value", ["", " , "])
+def test_an_empty_origin_list_is_refused(monkeypatch, value):
+    from pydantic import ValidationError
+
+    from app.core.settings import ApiSettings
+
+    monkeypatch.setenv("CORS_ORIGINS", value)
+    with pytest.raises(ValidationError, match="at least one origin"):
+        ApiSettings(_env_file=None)
+
+
+def test_the_app_refuses_to_start_with_a_bad_origin(monkeypatch):
+    """create_app is what uvicorn calls at startup: a bad setting stops it there."""
+    from pydantic import ValidationError
+
+    monkeypatch.setenv("CORS_ORIGINS", "http://localhost:5174/")
+    with pytest.raises(ValidationError, match="must not have a path"):
+        create_app()
+
+
 def test_preflight_with_an_unlisted_header_is_refused():
     headers = {**PREFLIGHT, "Access-Control-Request-Headers": "x-secret"}
     assert client().options("/api/projects/1/runs", headers=headers).status_code == 400

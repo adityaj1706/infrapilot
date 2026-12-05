@@ -14,7 +14,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Header, Query, status
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import Connection, Engine, func, insert, select, update
+from sqlalchemy import Connection, Engine, exists, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
 from app.api.deps import (
@@ -59,6 +59,9 @@ S = RunStatus
 attempts, artifacts, events = RunAttempt.__table__, Artifact.__table__, RunEvent.__table__
 
 IDEMPOTENCY_INDEX = "uq_runs_project_id_idempotency_key"
+# Foreign keys a submit can violate when a delete wins the race (app.api.projects).
+PROJECT_FK = "fk_runs_project_id_projects"
+PARENT_FK = "fk_runs_parent_run_id_runs"
 # Retries when the conflicting active run finishes before we can name it.
 SUBMIT_TRIES = 3
 
@@ -73,10 +76,12 @@ IdempotencyKey = Annotated[
 # --- submit ---------------------------------------------------------------
 
 
-def _insert_run(engine: Engine, project_id: int, prompt: str, key: str | None) -> RunAccepted:
+def _insert_run(engine: Engine, project_id: int, prompt: str, key: str | None,
+                parent: uuid.UUID | None) -> RunAccepted:
     with engine.begin() as conn:
         row = conn.execute(
-            insert(runs).values(project_id=project_id, prompt=prompt, idempotency_key=key)
+            insert(runs).values(project_id=project_id, prompt=prompt, idempotency_key=key,
+                                parent_run_id=parent)
             .returning(runs.c.id, runs.c.status)
         ).one()
         insert_created_event(conn, row.id)
@@ -84,20 +89,20 @@ def _insert_run(engine: Engine, project_id: int, prompt: str, key: str | None) -
 
 
 def _explain_conflict(conn: Connection, project_id: int, prompt: str, key: str | None,
-                      constraint: str | None) -> RunAccepted | None:
+                      parent: uuid.UUID | None, constraint: str | None) -> RunAccepted | None:
     """After a violation of one of the two run indexes: the replayed run, an ApiError,
     or None to retry."""
     # The key is checked first: a retried submit usually hits BOTH constraints,
     # because the run it created is still active.
     if key is not None:
         existing = conn.execute(
-            select(runs.c.id, runs.c.status, runs.c.prompt)
+            select(runs.c.id, runs.c.status, runs.c.prompt, runs.c.parent_run_id)
             .where(runs.c.project_id == project_id, runs.c.idempotency_key == key)
         ).first()
         if existing is not None:
-            if existing.prompt != prompt:
+            if existing.prompt != prompt or existing.parent_run_id != parent:
                 raise ApiError(409, "idempotency_key_reused",
-                               "this Idempotency-Key was already used with a different prompt",
+                               "this Idempotency-Key was already used with a different request",
                                run_id=str(existing.id))
             return RunAccepted(run_id=existing.id, status=existing.status)
     if constraint == ONE_ACTIVE_INDEX:
@@ -116,20 +121,34 @@ def _explain_conflict(conn: Connection, project_id: int, prompt: str, key: str |
              response_model=RunAccepted)
 def submit_run(project_id: int, body: RunCreate, engine: EngineDep, user_id: UserIdDep,
                idempotency_key: IdempotencyKey = None) -> RunAccepted:
+    parent = body.parent_run_id
     with engine.connect() as conn:
         owned_project(conn, project_id, user_id)
+        # Same project (so the same owner). One answer for "missing", "another user's" and
+        # "another project's", so the response never tells them apart.
+        if parent is not None and conn.scalar(select(runs.c.id).where(
+                runs.c.id == parent, runs.c.project_id == project_id)) is None:
+            raise ApiError(422, "invalid_parent_run", "parent_run_id is not a run of this project")
     # Before the run is stored: the prompt is later sent to an external LLM.
     if (kind := find_secret(body.prompt)) is not None:
         raise ApiError(422, "possible_secret", secret_message(kind), kind=kind)
     for _ in range(SUBMIT_TRIES):
         try:
-            return _insert_run(engine, project_id, body.prompt, idempotency_key)
+            return _insert_run(engine, project_id, body.prompt, idempotency_key, parent)
         except IntegrityError as exc:
             constraint = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
+            if constraint in (PROJECT_FK, PARENT_FK):
+                # A delete committed between the check above and the insert; the insert
+                # rolled back, so nothing is left behind. Report what is gone.
+                with engine.connect() as conn:
+                    owned_project(conn, project_id, user_id)  # 404 if the project went
+                raise ApiError(422, "invalid_parent_run", "parent_run_id is not a run of this project") \
+                    from None
             if constraint not in (ONE_ACTIVE_INDEX, IDEMPOTENCY_INDEX):
                 raise  # not a conflict we can explain: a generic 500, logged in full
         with engine.connect() as conn:
-            result = _explain_conflict(conn, project_id, body.prompt, idempotency_key, constraint)
+            result = _explain_conflict(conn, project_id, body.prompt, idempotency_key, parent,
+                                       constraint)
         if result is not None:
             return result
     raise ApiError(503, "busy", "the project's runs changed repeatedly; try again")
@@ -195,7 +214,9 @@ def get_run(run_id: uuid.UUID, engine: EngineDep, user_id: UserIdDep) -> RunOut:
             .where(attempts.c.run_id == run_id).order_by(attempts.c.attempt_no)
         ).all()
         repairs = applied_patches(_records(conn, run_id))
+        replay = conn.scalar(select(exists().where(events.c.run_id == run_id, events.c.type == "replay")))
     return RunOut(
+        parent_run_id=r.parent_run_id, replay=bool(replay),
         accepted_findings=_stored_approval(r.id, r.accepted_findings),
         id=r.id, project_id=r.project_id, status=r.status, prompt=r.prompt, spec=r.spec,
         explicit_paths=r.explicit_paths, attempt_count=r.attempt_count,
