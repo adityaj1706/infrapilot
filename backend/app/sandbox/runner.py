@@ -2,8 +2,11 @@
 
 The container runs the image's fixed entrypoint (sandbox/runner.py) and
 nothing else: this module never passes a command (CLAUDE.md invariant 5).
-Files go in and result.json comes out only through the Docker archive API,
-so no host path is ever mounted (invariant 6).
+The root filesystem is read-only and the only writable places are sized
+tmpfs mounts (invariant 6). The Docker archive API cannot write into those
+(it refuses any copy into a read-only container, and does not see tmpfs
+contents), so files go in as a tar on the container's stdin and the result
+comes out on its stdout, over one Docker attach socket. No host path is used.
 """
 from __future__ import annotations
 
@@ -12,7 +15,10 @@ import json
 import logging
 import posixpath
 import re
+import socket
+import struct
 import tarfile
+import threading
 import uuid
 from time import monotonic
 from typing import Literal
@@ -29,7 +35,7 @@ log = logging.getLogger(__name__)
 SANDBOX_IMAGE = "infrapilot-sandbox:dev"
 SANDBOX_UID = 10001
 WORKDIR = "/work"
-RESULT_PATH = f"{WORKDIR}/result.json"
+CONTAINER_TMP = "/tmp"  # noqa: S108 - a tmpfs inside the container, not a host path
 
 # Blueprint sandbox timeout for the whole container run.
 SANDBOX_TIMEOUT_S = 120
@@ -38,16 +44,40 @@ SANDBOX_TIMEOUT_S = 120
 LABEL_SANDBOX = "infrapilot.sandbox"
 LABEL_RUN_ID = "infrapilot.run_id"
 
-# Measured with the 6.74.0 provider: `terraform validate` holds ~590 MiB RSS;
-# full runs pass reliably at 512 MiB and get OOM-killed at 448 MiB and below.
-# 1 GiB gives 2x the lowest clean limit. Swap equals memory, so no swap.
-MEMORY_LIMIT = "1g"
+MIB = 1024 * 1024
+
+# The only writable places (the root filesystem is read-only). Measured on the
+# two-services fixture: /work holds ~30 KB (inputs, the .terraform symlink tree,
+# the lock file); /tmp ~250 KB (Checkov's lark grammar cache); nothing writes
+# /dev/shm. HOME needs nothing (Rosetta skips its cache when HOME is read-only).
+# noexec is safe: the provider runs from /opt/mirror through a symlink.
+WORK_TMPFS_BYTES = 32 * MIB
+TMP_TMPFS_BYTES = 32 * MIB
+SHM_BYTES = 8 * MIB
+_TMPFS_OPTS = "rw,noexec,nosuid,nodev"
+TMPFS = {
+    WORKDIR: f"{_TMPFS_OPTS},size={WORK_TMPFS_BYTES},uid={SANDBOX_UID},gid={SANDBOX_UID},mode=0700",
+    CONTAINER_TMP: f"{_TMPFS_OPTS},size={TMP_TMPFS_BYTES},mode=1777",
+}
+
+# Memory for the processes themselves. Lowest limit at which a full run passes
+# with the 6.74.0 provider (`terraform validate` is the peak): 512 MiB on amd64
+# (Task 3), 768 MiB under Rosetta emulation on Apple Silicon (OOM at 704 MiB,
+# measured 2026-12-05). 1.5 GiB is 2x the emulated floor.
+PROCESS_MEMORY_BYTES = 1536 * MIB
+# tmpfs pages are charged to the container's memory cgroup and, with no swap,
+# cannot be reclaimed: measured, 400 MiB written into a tmpfs under a 256 MiB
+# limit got the container OOM-killed. So the limit covers every tmpfs at its
+# full size on top of the process budget; a full tmpfs then fails with ENOSPC
+# (a clean, reported error) instead of an OOM kill. Swap equals memory: no swap.
+MEMORY_LIMIT_BYTES = PROCESS_MEMORY_BYTES + WORK_TMPFS_BYTES + TMP_TMPFS_BYTES + SHM_BYTES
+MEMORY_LIMIT = f"{MEMORY_LIMIT_BYTES // MIB}m"  # 1608m
 
 # Largest file any process may write (RLIMIT_FSIZE, bytes). The biggest file a
-# run writes is result.json (<= 16 MB); `init` symlinks the provider from the
-# mirror instead of copying it (verified: .terraform is 66 bytes). This bounds
-# each file, not total disk use; the container's writable layer has no quota.
-MAX_FILE_BYTES = 64 * 1024 * 1024
+# run writes is Checkov's ~250 KB grammar cache; `init` symlinks the provider
+# from the mirror instead of copying it. Below the tmpfs sizes, so one runaway
+# file is stopped (EFBIG) before it fills an area.
+MAX_FILE_BYTES = 16 * MIB
 
 # Every container this module creates uses exactly these settings.
 CONTAINER_KWARGS: dict = {
@@ -58,6 +88,10 @@ CONTAINER_KWARGS: dict = {
     "security_opt": ["no-new-privileges:true"],
     "mem_limit": MEMORY_LIMIT,
     "memswap_limit": MEMORY_LIMIT,
+    "read_only": True,
+    "tmpfs": TMPFS,
+    "shm_size": SHM_BYTES,
+    "stdin_open": True,  # the input tar arrives on stdin
     "nano_cpus": 1_000_000_000,  # 1 CPU
     "pids_limit": 256,
     "environment": {},  # nothing from the host environment, so no secrets
@@ -72,13 +106,16 @@ FILE_NAME = re.compile(r"^[A-Za-z0-9_-]+\.tf$")
 # The in-container runner caps each stream's JSON-encoded size at 2 MB
 # (4 steps x 2 streams = 16 MB), so a valid result always fits.
 MAX_RESULT_BYTES = 20_000_000
+# Backstop for a silent attach socket; the container timeout normally ends it first.
+SOCKET_SLACK_S = 30
+PUMP_JOIN_S = 10
 TAR_BLOCK = 512
 LOG_TAIL_LINES = 50
 MAX_LOG_BYTES = 8_000
 
 
 class SandboxError(Exception):
-    """The sandbox itself failed: no usable result.json was produced."""
+    """The sandbox itself failed: no usable result was produced."""
 
 
 class StepResult(BaseModel):
@@ -97,24 +134,30 @@ class SandboxResult(BaseModel):
 
     schema_version: Literal[1] = Field(alias="schema")
     steps: list[StepResult]
-    # Set by the host, not read from result.json.
+    # A writable tmpfs filled up; the run stopped there. Absent in results
+    # stored before Task 18, hence the default.
+    disk_full: bool = False
+    # Set by the host, not read from the container's output.
     timed_out: bool = False
     oom_killed: bool = False
 
 
+_RESULT_KEYS = {"schema", "steps", "disk_full"}
+
+
 def parse_result(raw: bytes | None) -> SandboxResult:
-    """Parse result.json bytes; raise SandboxError if missing or malformed."""
-    if raw is None:
-        raise SandboxError("result.json missing")
+    """Parse the container's result bytes; raise SandboxError if missing or malformed."""
+    if not raw:
+        raise SandboxError("result missing")
     try:
         data = json.loads(raw)
         if not isinstance(data, dict) or not {"schema", "steps"} <= data.keys():
             raise ValueError("expected an object with 'schema' and 'steps'")
-        if data.keys() - {"schema", "steps"}:
-            raise ValueError(f"unexpected keys: {sorted(data.keys() - {'schema', 'steps'})}")
+        if data.keys() - _RESULT_KEYS:
+            raise ValueError(f"unexpected keys: {sorted(data.keys() - _RESULT_KEYS)}")
         return SandboxResult.model_validate(data)
     except (ValueError, ValidationError) as exc:  # JSONDecodeError is a ValueError
-        raise SandboxError(f"result.json malformed: {exc}") from exc
+        raise SandboxError(f"result malformed: {exc}") from exc
 
 
 def container_labels(run_id: str | None) -> dict[str, str]:
@@ -134,9 +177,7 @@ def run_sandbox(files: dict[str, str], timeout_s: int, run_id: str | None = None
     try:
         container = client.containers.create(**CONTAINER_KWARGS, labels=labels)
         try:
-            if not container.put_archive(WORKDIR, archive):
-                raise SandboxError("copying files into the container failed")
-            return _run(container, timeout_s)
+            return _run(container, archive, timeout_s)
         finally:
             remove_container(container)
     finally:
@@ -148,7 +189,7 @@ def run_sandbox(files: dict[str, str], timeout_s: int, run_id: str | None = None
 
 
 def build_archive(files: dict[str, str], uid: int = SANDBOX_UID) -> bytes:
-    """A tar of flat `*.tf` files owned by `uid`, for put_archive."""
+    """A tar of flat `*.tf` files owned by `uid` (sandbox stdin, or put_archive for the cost image)."""
     if not files:
         raise ValueError("no files to validate")
     buf = io.BytesIO()
@@ -186,26 +227,126 @@ def start_and_wait(container: Container, timeout_s: int) -> bool:
     return False
 
 
-def _run(container: Container, timeout_s: int) -> SandboxResult:
-    """Start the created container and turn its outcome into a result."""
-    if start_and_wait(container, timeout_s):
+class StreamPump(threading.Thread):
+    """Send the input tar on a container's stdin, then collect its stdout and stderr.
+
+    One attach socket carries both directions. With no TTY, Docker frames the
+    output: an 8-byte header (stream id, 3 zero bytes, big-endian length) then
+    the payload. stdout is kept up to `max_out` bytes (`overflow` is set past
+    that); only the last MAX_LOG_BYTES of stderr are kept. Bytes past either
+    limit are read and dropped, so the container never blocks on a full pipe.
+    """
+
+    def __init__(self, sock: socket.socket, data: bytes, max_out: int = MAX_RESULT_BYTES):
+        super().__init__(name="sandbox-stream", daemon=True)
+        self.sock, self.data, self.max_out = sock, data, max_out
+        self.out, self.err = bytearray(), bytearray()
+        self.overflow = False
+        self.error: str | None = None
+
+    def run(self) -> None:
+        try:
+            self.sock.sendall(self.data)
+            self.sock.shutdown(socket.SHUT_WR)  # EOF on the container's stdin
+        except OSError:
+            pass  # it stopped reading (exited or killed); its output says why
+        try:
+            self._read_frames()
+        except (OSError, ValueError) as exc:
+            self.error = f"{type(exc).__name__}: {exc}"
+
+    def _read_frames(self) -> None:
+        while (header := self._read_exactly(8)) is not None:
+            kind, length = header[0], struct.unpack(">I", header[4:])[0]
+            if kind not in (1, 2) or header[1:4] != b"\0\0\0":
+                raise ValueError(f"unexpected stream header {header!r}")
+            while length:
+                chunk = self.sock.recv(min(length, 65536))
+                if not chunk:
+                    raise ValueError("stream ended inside a frame")
+                length -= len(chunk)
+                self._keep(kind, chunk)
+
+    def _keep(self, kind: int, chunk: bytes) -> None:
+        if kind == 1:
+            room = self.max_out - len(self.out)
+            self.out += chunk[:max(room, 0)]
+            self.overflow = self.overflow or len(chunk) > room
+        else:
+            self.err += chunk
+            del self.err[:-MAX_LOG_BYTES]
+
+    def _read_exactly(self, n: int) -> bytes | None:
+        """n bytes, or None at a clean end of stream."""
+        buf = b""
+        while len(buf) < n:
+            chunk = self.sock.recv(n - len(buf))
+            if not chunk:
+                if buf:
+                    raise ValueError("stream ended inside a frame header")
+                return None
+            buf += chunk
+        return buf
+
+    def stderr_tail(self) -> str:
+        text = bytes(self.err).decode("utf-8", "replace")
+        return f"\n--- container stderr (last {MAX_LOG_BYTES} bytes) ---\n{text}"
+
+
+def _raw_socket(attached) -> socket.socket:
+    # docker-py returns socket.SocketIO over the daemon connection; the pump
+    # needs the socket itself for sendall and the half-close.
+    return getattr(attached, "_sock", attached)
+
+
+def close_attached(attached) -> None:
+    """Close an attach socket: docker-py's HTTP response first, then the socket.
+
+    Measured: if the response outlives its socket and the client is closed
+    (run_sandbox does both), garbage-collecting it raises "I/O operation on
+    closed file" (29 of 30 runs); closing the response first, 0 of 30.
+    """
+    sock = _raw_socket(attached)  # first: closing the response clears attached._sock
+    response = getattr(attached, "_response", None)  # set by docker-py for unix sockets
+    if response is not None:
+        response.close()
+    sock.close()
+
+
+def _run(container: Container, archive: bytes, timeout_s: int) -> SandboxResult:
+    """Attach, start the created container, exchange the streams and read the outcome."""
+    # Attach before start, so no output is missed.
+    attached = container.attach_socket(params={"stdin": 1, "stdout": 1, "stderr": 1, "stream": 1})
+    sock = _raw_socket(attached)
+    try:
+        sock.settimeout(timeout_s + SOCKET_SLACK_S)
+        pump = StreamPump(sock, archive)
+        pump.start()
+        timed_out = start_and_wait(container, timeout_s)
+        # The stream ends when the container exits (or is killed).
+        pump.join(PUMP_JOIN_S)
+    finally:
+        close_attached(attached)  # also unblocks a pump still waiting in recv
+    if timed_out:
         return SandboxResult(schema_version=1, steps=[], timed_out=True)
+    if pump.is_alive():
+        raise SandboxError(f"container output did not end after exit{pump.stderr_tail()}")
 
     container.reload()
     state = container.attrs["State"]
-    raw = _read_result(container)
-    if raw is None and state.get("OOMKilled"):
-        raise SandboxError(f"memory limit exceeded ({MEMORY_LIMIT}){_logs(container)}")
+    if pump.overflow:
+        raise SandboxError(f"result too large (over {MAX_RESULT_BYTES} bytes){pump.stderr_tail()}")
+    if pump.error:
+        raise SandboxError(f"container output unreadable: {pump.error}{pump.stderr_tail()}")
+    raw = bytes(pump.out)
+    if not raw and state.get("OOMKilled"):
+        raise SandboxError(f"memory limit exceeded ({MEMORY_LIMIT}){pump.stderr_tail()}")
     try:
         result = parse_result(raw)
     except SandboxError as exc:
-        raise SandboxError(f"{exc} (exit code {state.get('ExitCode')}){_logs(container)}") from exc
+        raise SandboxError(f"{exc} (exit code {state.get('ExitCode')}){pump.stderr_tail()}") from exc
     # A child (e.g. the provider) can be OOM-killed while runner.py survives.
     return result.model_copy(update={"oom_killed": bool(state.get("OOMKilled"))})
-
-
-def _read_result(container: Container) -> bytes | None:
-    return read_file(container, RESULT_PATH, MAX_RESULT_BYTES)
 
 
 def read_file(container: Container, path: str, max_bytes: int) -> bytes | None:

@@ -1,21 +1,35 @@
 """Fixed entrypoint of the sandbox container.
 
-Runs a hard-coded tool sequence over /work and writes /work/result.json.
-Takes no arguments and reads no environment: nothing from a user or an LLM
-can change what is executed.
+Reads a tar of flat *.tf files on stdin, writes them into /work, runs a
+hard-coded tool sequence over them and prints one JSON result on stdout
+(logs go to stderr). The root filesystem is read-only; /work and /tmp are
+size-limited tmpfs mounts. Takes no arguments and reads no environment:
+nothing from a user or an LLM can change what is executed.
 """
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
+import re
+import shutil
 import signal
 import subprocess
+import sys
+import tarfile
 import threading
 import time
 
 WORK = "/work"
 STEP_TIMEOUT_S = 60
+
+# The writable tmpfs mounts. Less free space than this after a step means
+# the area filled up: a write that failed with ENOSPC left at most one chunk.
+WRITABLE = (WORK, "/tmp")  # noqa: S108 - a tmpfs inside the container
+MIN_FREE_BYTES = 1024 * 1024
+# Same rule as the host's FILE_NAME: flat names, so nothing lands outside /work.
+TF_NAME = re.compile(r"^[A-Za-z0-9_-]+\.tf$")
 
 # (name, argv, stop_if_failed)
 STEPS: list[tuple[str, list[str], bool]] = [
@@ -34,7 +48,7 @@ STEPS: list[tuple[str, list[str], bool]] = [
 ]
 
 # Per stream, measured as JSON-encoded size (escaping can grow a byte to 6),
-# so result.json stays under 4 steps x 2 streams x 2 MB = 16 MB, below the
+# so the result stays under 4 steps x 2 streams x 2 MB = 16 MB, below the
 # host's 20 MB limit. Bytes past the cap are read and discarded while the
 # tool runs, never held in memory.
 MAX_OUTPUT = 2_000_000
@@ -137,23 +151,92 @@ def run_step(name: str, argv: list[str], timeout_s: float = STEP_TIMEOUT_S) -> d
     }
 
 
-def write_result(steps: list[dict]) -> None:
-    # Write then rename: the host sees a complete result.json or none at all.
-    tmp = f"{WORK}/.result.json.tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump({"schema": 1, "steps": steps}, fh)
-    os.replace(tmp, f"{WORK}/result.json")
+class UnpackError(Exception):
+    """The input archive held something other than flat *.tf regular files."""
 
 
-def main() -> None:
+def unpack(stream, dest: str | None = None) -> None:
+    """Write each member of a streamed tar into `dest`, refusing anything unexpected.
+
+    Members are copied by hand rather than extracted, so no link, device,
+    directory or path from the archive is ever created. OSError (ENOSPC when
+    the tmpfs is full, EFBIG over the file size limit) propagates.
+    """
+    with tarfile.open(fileobj=stream, mode="r|") as tar:
+        for member in tar:
+            if not member.isreg() or not TF_NAME.fullmatch(member.name):
+                raise UnpackError(f"unexpected archive member {member.name!r}")
+            src = tar.extractfile(member)
+            # "x": a repeated name fails instead of overwriting.
+            with open(os.path.join(dest or WORK, member.name), "xb") as fh:
+                shutil.copyfileobj(src, fh, CHUNK)
+
+
+def drain(stream) -> None:
+    """Read the rest of stdin and drop it.
+
+    Needed after a failed unpack: if the container exits with input still
+    unread, Docker's stdin copy blocks and the host never sees the output end.
+    The host bounds that case anyway; this keeps the normal failure clean.
+    """
+    while stream.read(CHUNK):
+        pass
+
+
+def full_areas() -> list[str]:
+    """Writable mounts with less than MIN_FREE_BYTES left."""
+    full = []
+    for path in WRITABLE:
+        st = os.statvfs(path)
+        if st.f_bavail * st.f_frsize < MIN_FREE_BYTES:
+            full.append(path)
+    return full
+
+
+def failed_step(name: str, message: str, started: float) -> dict:
+    return {
+        "name": name, "exit_code": 1, "timed_out": False,
+        "duration_ms": int((time.monotonic() - started) * 1000),
+        "stdout": "", "stderr": bounded_text(message.encode()),
+    }
+
+
+def emit(steps: list[dict], disk_full: bool, out=None) -> None:
+    """Print the one result on stdout. A partial write (killed mid-way) is invalid JSON."""
+    out = out or sys.stdout.buffer
+    out.write(json.dumps({"schema": 1, "steps": steps, "disk_full": disk_full}).encode())
+    out.flush()
+
+
+def run_all(stdin) -> tuple[list[dict], bool]:
+    started = time.monotonic()
+    try:
+        try:
+            unpack(stdin)
+        finally:
+            drain(stdin)
+    except OSError as exc:
+        return [failed_step("unpack", f"writing the input files failed: {exc}", started)], (
+            exc.errno == errno.ENOSPC or bool(full_areas()))
+    except (tarfile.TarError, UnpackError) as exc:
+        return [failed_step("unpack", f"input archive rejected: {exc}", started)], False
+    if full_areas():
+        return [failed_step("unpack", "the input files filled the work area", started)], True
     results = []
     for name, argv, stop_if_failed in STEPS:
         step = run_step(name, argv)
         results.append(step)
+        # A tool that filled a writable area: whatever it reported is unreliable.
+        if full_areas():
+            return results, True
         # checkov exits 1 when it finds failed checks; that is data, not a crash.
         if stop_if_failed and step["exit_code"] != 0:
             break
-    write_result(results)
+    return results, False
+
+
+def main() -> None:
+    emit(*run_all(sys.stdin.buffer))
 
 
 if __name__ == "__main__":
