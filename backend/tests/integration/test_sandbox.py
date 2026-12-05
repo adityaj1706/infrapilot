@@ -1,9 +1,9 @@
-"""Task 3 acceptance tests. Need Docker and the image: `make test-integration`.
+"""Task 3 and Task 18 acceptance tests. Need Docker and the image: `make test-integration`.
 
 Tests that need a command other than the fixed entrypoint (network probe,
-audit hook) build their container from the same CONTAINER_KWARGS that
-run_sandbox uses, overriding only the entrypoint. run_sandbox itself takes
-no command.
+audit hook, write probes) build their container from the same CONTAINER_KWARGS
+that run_sandbox uses (read-only root, tmpfs, no network), overriding only the
+entrypoint. run_sandbox itself takes no command.
 """
 import json
 import time
@@ -13,14 +13,21 @@ import docker
 import docker.errors
 import pytest
 
+from app.sandbox.outcome import DISK_FULL_MESSAGE, failure
 from app.sandbox.runner import (
     CONTAINER_KWARGS,
     MAX_FILE_BYTES,
+    MAX_RESULT_BYTES,
+    MEMORY_LIMIT_BYTES,
     SANDBOX_IMAGE,
-    WORKDIR,
+    SHM_BYTES,
+    TMPFS,
     SandboxError,
-    _read_result,
+    StreamPump,
+    _raw_socket,
     build_archive,
+    close_attached,
+    read_file,
     run_sandbox,
 )
 from app.spec.models import InfraSpec
@@ -52,13 +59,20 @@ def sandbox_containers(client) -> set[str]:
 
 
 def run_command(client, argv: list[str], files: dict[str, str] | None = None) -> tuple[int, str, str]:
-    """Test-only: run a fixed argv in a container with the sandbox settings."""
+    """Test-only: run a fixed argv in a container with the sandbox settings.
+
+    `files` arrive as a tar on stdin, as in run_sandbox; the probe unpacks them
+    itself (runner.unpack). Output is read back from the log driver.
+    """
     c = client.containers.create(**{**CONTAINER_KWARGS, "entrypoint": argv})
     try:
-        if files:
-            assert c.put_archive(WORKDIR, build_archive(files))
+        attached = c.attach_socket(params={"stdin": 1, "stdout": 1, "stderr": 1, "stream": 1})
+        pump = StreamPump(_raw_socket(attached), build_archive(files) if files else b"")
+        pump.start()
         c.start()
         code = c.wait(timeout=RUN_TIMEOUT_S)["StatusCode"]
+        pump.join(10)
+        close_attached(attached)
         out = c.logs(stdout=True, stderr=False).decode()
         err = c.logs(stdout=False, stderr=True).decode()
         return code, out, err
@@ -129,9 +143,12 @@ def test_container_settings_applied(client):
         assert host["NetworkMode"] == "none"
         assert host["CapDrop"] == ["ALL"]
         assert host["SecurityOpt"] == ["no-new-privileges:true"]
-        assert host["Memory"] == host["MemorySwap"] == 1024**3
+        assert host["Memory"] == host["MemorySwap"] == MEMORY_LIMIT_BYTES == 1608 * 1024**2
         assert host["NanoCpus"] == 1_000_000_000 and host["PidsLimit"] == 256
         assert not host.get("Binds") and not host.get("Mounts") and not c.attrs["Mounts"]
+        assert host["ReadonlyRootfs"] is True
+        assert host["Tmpfs"] == TMPFS and host["ShmSize"] == SHM_BYTES
+        assert c.attrs["Config"]["OpenStdin"] is True and c.attrs["Config"]["Tty"] is False
         assert c.attrs["Config"]["User"] == "10001:10001"
         assert host["Ulimits"] == [{"Name": "fsize", "Soft": MAX_FILE_BYTES, "Hard": MAX_FILE_BYTES}]
         assert host["LogConfig"] == {"Type": "json-file", "Config": {"max-size": "1m", "max-file": "1"}}
@@ -166,6 +183,11 @@ def test_runtime_identity_and_env(client):
     assert set(got["env"]) <= allowed, set(got["env"]) - allowed
 
 
+# read_file now serves only the cost runner, whose container has a writable
+# root (the archive API cannot read a tmpfs), so this uses a writable root too.
+WRITABLE_ROOT = {**CONTAINER_KWARGS, "read_only": False, "tmpfs": {}}
+
+
 @pytest.mark.parametrize(
     ("make_result", "match"),
     [
@@ -175,13 +197,13 @@ def test_runtime_identity_and_env(client):
     ],
     ids=["symlink", "directory", "fifo"],
 )
-def test_untrusted_result_types_rejected(client, make_result, match):
-    c = client.containers.create(**{**CONTAINER_KWARGS, "entrypoint": ["sh", "-c", make_result]})
+def test_untrusted_report_types_rejected(client, make_result, match):
+    c = client.containers.create(**{**WRITABLE_ROOT, "entrypoint": ["sh", "-c", make_result]})
     try:
         c.start()
         assert c.wait(timeout=RUN_TIMEOUT_S)["StatusCode"] == 0
         with pytest.raises(SandboxError, match=match):
-            _read_result(c)
+            read_file(c, "/work/result.json", MAX_RESULT_BYTES)
     finally:
         c.remove(force=True)
 
@@ -204,7 +226,9 @@ def write(path, mib):
         return "ok"
     except OSError as exc:
         return errno.errorcode.get(exc.errno, str(exc.errno))
-out = {"under": write("/work/under", 60), "over": write("/work/over", 70), "tmp": write("/tmp/over", 70)}
+out = {"under": write("/work/under", 14)}
+os.remove("/work/under")
+out.update(over=write("/work/over", 20), tmp=write("/tmp/over", 20))
 out["over_size"] = os.path.getsize("/work/over")
 print(json.dumps(out))
 """
@@ -214,11 +238,12 @@ def test_file_larger_than_limit_cannot_be_written(client):
     code, out, err = run_command(client, ["python", "-c", FILE_PROBE])
     assert code == 0, err
     got = json.loads(out)
-    assert got["under"] == "ok"  # 60 MiB: below the limit, so the limit is the cause below
+    assert got["under"] == "ok"  # 14 MiB: below the limit, so the limit is the cause below
+    # 20 MiB fits in either 32 MiB tmpfs, so EFBIG (not ENOSPC) is the file size limit.
     assert got["over"] == "EFBIG" and got["tmp"] == "EFBIG"
     assert got["over_size"] == MAX_FILE_BYTES  # stopped exactly at the limit
     # Tools that don't ignore SIGXFSZ (Python does) are killed by it: 128 + 25.
-    dd = "dd if=/dev/zero of=/work/x bs=1M count=70 2>/dev/null; echo $?"
+    dd = "dd if=/dev/zero of=/work/x bs=1M count=20 2>/dev/null; echo $?"
     code, out, _ = run_command(client, ["sh", "-c", dd])
     assert out.strip() == "153"
 
@@ -257,6 +282,7 @@ CHECKOV_AUDIT = """
 import json, sys
 sys.path.insert(0, "/opt")
 import runner
+runner.unpack(sys.stdin.buffer)  # the files, exactly as the real entrypoint receives them
 events = []
 WATCH = {"socket.getaddrinfo", "socket.gethostbyname", "socket.connect", "urllib.Request"}
 sys.addaudithook(lambda e, a: events.append([e, repr(a)[:200]]) if e in WATCH else None)
@@ -278,6 +304,88 @@ def test_checkov_makes_no_network_calls(client):
     assert report["exit"] in (0, 1), err
     assert json.loads(out)  # checkov actually scanned and produced JSON
     assert report["net_events"] == []
+
+
+# Task 18: read-only root filesystem, sized tmpfs, a clean result when one fills.
+WRITE_PROBE = """
+import errno, json, os, subprocess
+def try_write(path):
+    try:
+        with open(path, "ab") as f:
+            f.write(b"x")
+        return "ok"
+    except OSError as exc:
+        return errno.errorcode.get(exc.errno, str(exc.errno))
+paths = ["/x", "/etc/x", "/opt/runner.py", "/opt/mirror/x", "/usr/local/bin/terraform",
+         "/home/sandbox/x", "/var/tmp/x", "/root/x", "/work/x", "/tmp/x", "/dev/shm/x"]
+out = {p: try_write(p) for p in paths}
+# noexec on the tmpfs mounts: a binary copied there cannot be run.
+subprocess.run(["cp", "/bin/true", "/tmp/t"], check=True)
+try:
+    subprocess.run(["/tmp/t"], check=True)
+    out["exec_tmp"] = "ok"
+except PermissionError:
+    out["exec_tmp"] = "EACCES"
+# /dev/shm is a tmpfs too: sized, so filling it fails with ENOSPC.
+try:
+    with open("/dev/shm/fill", "wb") as f:
+        for _ in range(12):
+            f.write(b"\\0" * 1048576)
+    out["shm_fill"] = "ok"
+except OSError as exc:
+    out["shm_fill"] = errno.errorcode.get(exc.errno)
+print(json.dumps(out))
+"""
+
+
+def test_writes_outside_the_writable_area_fail(client):
+    code, out, err = run_command(client, ["python", "-c", WRITE_PROBE])
+    assert code == 0, err
+    got = json.loads(out)
+    # New files, and the sandbox user's own HOME: only the read-only root can refuse these.
+    for path in ("/x", "/etc/x", "/opt/mirror/x", "/home/sandbox/x", "/var/tmp/x"):  # noqa: S108
+        assert got[path] == "EROFS", (path, got[path])
+    # Existing root-owned files: the permission check comes first (EACCES); either way, no write.
+    for path in ("/opt/runner.py", "/usr/local/bin/terraform", "/root/x"):
+        assert got[path] in ("EACCES", "EROFS"), (path, got[path])
+    assert got["/work/x"] == got["/tmp/x"] == got["/dev/shm/x"] == "ok"  # noqa: S108 - in the container
+    assert got["exec_tmp"] == "EACCES"
+    assert got["shm_fill"] == "ENOSPC"  # 12 MiB into the 8 MiB /dev/shm
+
+
+def test_filling_the_work_area_fails_cleanly(client):
+    # Each file is under the 16 MiB file limit; together they exceed /work (32 MiB).
+    files = {f"fill_{i}.tf": "#" * 12_000_000 + "\n" for i in range(3)}
+    before = sandbox_containers(client)
+
+    result = run_sandbox(files, RUN_TIMEOUT_S)
+
+    assert result.disk_full is True and not result.timed_out and not result.oom_killed
+    assert [s.name for s in result.steps] == ["unpack"]
+    assert "No space left on device" in result.steps[0].stderr
+    assert failure(result) == ("sandbox_disk_full", DISK_FULL_MESSAGE)
+    assert sandbox_containers(client) == before  # container removed
+
+
+TOOL_FILL = """
+import io, json, sys
+sys.path.insert(0, "/opt")
+import runner
+# A tool that fills /work (three files, each under the 16 MiB file limit).
+fill = "for i in 1 2 3; do head -c 15000000 /dev/zero > /work/f$i || exit 1; done"
+runner.STEPS = [("fill", ["sh", "-c", fill], False), ("after", ["true"], False)]
+steps, disk_full = runner.run_all(sys.stdin.buffer)
+print(json.dumps({"steps": [[s["name"], s["stderr"]] for s in steps], "disk_full": disk_full}))
+"""
+
+
+def test_a_tool_that_fills_the_work_area_stops_the_run(client):
+    code, out, err = run_command(client, ["python", "-c", TOOL_FILL], {"main.tf": "# x\n"})
+    assert code == 0, err
+    got = json.loads(out)
+    assert got["disk_full"] is True
+    assert [s[0] for s in got["steps"]] == ["fill"]  # "after" never ran
+    assert "No space left on device" in got["steps"][0][1]
 
 
 # 4. A run exceeding the timeout is killed and reported.

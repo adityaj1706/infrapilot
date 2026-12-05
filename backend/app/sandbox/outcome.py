@@ -6,9 +6,20 @@ from __future__ import annotations
 
 import json
 
-from app.sandbox.runner import SandboxResult
+from app.sandbox.runner import (
+    CONTAINER_TMP,
+    MIB,
+    TMP_TMPFS_BYTES,
+    WORK_TMPFS_BYTES,
+    WORKDIR,
+    SandboxResult,
+)
 
 REQUIRED_STEPS = ("fmt", "init", "validate")
+DISK_FULL_MESSAGE = (
+    f"the sandbox ran out of writable space ({WORKDIR} {WORK_TMPFS_BYTES // MIB} MiB, "
+    f"{CONTAINER_TMP} {TMP_TMPFS_BYTES // MIB} MiB) and stopped"
+)
 
 
 def checkov_counts(stdout: str) -> tuple[int, int] | None:
@@ -46,6 +57,10 @@ def failure(result: SandboxResult) -> tuple[str, str] | None:
         return "sandbox_timeout", "sandbox run exceeded its timeout and was killed"
     if result.oom_killed:
         return "sandbox_oom", "a sandbox process ran out of memory"
+    if result.disk_full:
+        return "sandbox_disk_full", DISK_FULL_MESSAGE
+    if "unpack" in steps:
+        return "sandbox_error", f"the sandbox could not write the input files: {steps['unpack'].stderr}"
     timed_out = [n for n in REQUIRED_STEPS if n in steps and steps[n].timed_out]
     if timed_out:
         return "sandbox_timeout", f"Terraform step timed out: {', '.join(timed_out)}"

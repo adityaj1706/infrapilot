@@ -13,7 +13,7 @@ import docker.errors
 import requests
 from pydantic import ValidationError
 
-from app.sandbox.outcome import REQUIRED_STEPS, checkov_counts
+from app.sandbox.outcome import REQUIRED_STEPS, checkov_counts, failure
 from app.sandbox.runner import SANDBOX_TIMEOUT_S, SandboxError, SandboxResult, run_sandbox
 from app.spec.models import InfraSpec
 from app.terraform.renderer import render
@@ -33,7 +33,7 @@ exit codes:
   1    fmt, init or validate failed
   2    bad input: invalid spec, unsupported component, --out not new/empty
   3    sandbox problem: SandboxError, Docker unavailable, timeout, out of
-       memory, or the Checkov scan did not complete
+       memory, out of writable space, or the Checkov scan did not complete
   130  interrupted with Ctrl+C
 
 Output files are kept on every exit code except when the spec is invalid or
@@ -120,6 +120,9 @@ def summarise(result: SandboxResult) -> int:
         return EXIT_SANDBOX
     if result.oom_killed:
         print("error: a sandbox process ran out of memory", file=sys.stderr)
+        return EXIT_SANDBOX
+    if result.disk_full or "unpack" in steps:
+        print(f"error: {failure(result)[1]}", file=sys.stderr)
         return EXIT_SANDBOX
     if any(steps[n].timed_out for n in REQUIRED_STEPS if n in steps):
         print("error: a Terraform step timed out in the sandbox", file=sys.stderr)

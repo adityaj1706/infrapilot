@@ -235,8 +235,11 @@ def test_write_error_exits_2_with_path_and_reason(tmp_path, capsys, fake_sandbox
         (result(timed_out=True), "exceeded 120s"),
         (result(step("fmt"), step("init"), step("validate"), oom_killed=True), "out of memory"),
         (result(step("fmt"), step("init"), step("validate", -1, timed_out=True)), "Terraform step timed out"),
+        (result(step("fmt"), step("init", 1), disk_full=True), "ran out of writable space (/work 32 MiB"),
+        (result(step("unpack", 1)), "could not write the input files"),
     ],
-    ids=["sandbox-error", "docker-unavailable", "connection-lost", "timeout", "oom", "step-timeout"],
+    ids=["sandbox-error", "docker-unavailable", "connection-lost", "timeout", "oom", "step-timeout",
+         "disk-full", "unpack-failed"],
 )
 def test_sandbox_problems_exit_3(tmp_path, capsys, fake_sandbox, outcome, message):
     fake_sandbox.outcome = outcome

@@ -1,6 +1,7 @@
 """The worker: claims runs and drives them through the state machine.
 
     python -m app.runs.worker [--stale-after 180] [--heartbeat 10] [--idle 1]
+                              [--cleanup-every 300] [--orphan-max-age 3600]
 
 Claim: one transaction selects the oldest claimable run with
 FOR UPDATE SKIP LOCKED (two workers never get the same row and never wait for
@@ -23,6 +24,10 @@ PUBLISHING opens the pull request with GITHUB_TOKEN (app.integrations.github):
 PUBLISHED on success, back to READY with the error otherwise. Without a token
 the worker starts with one warning and every publish returns to READY with
 "GitHub token not configured".
+
+Container cleanup (app.runs.cleanup) runs on start and every --cleanup-every
+seconds, between runs: it removes sandbox and cost containers whose run is
+finished or stale, or unknown to this database and older than --orphan-max-age.
 """
 from __future__ import annotations
 
@@ -33,8 +38,10 @@ import os
 import socket
 import threading
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
+from time import monotonic
 from typing import Any
 
 from sqlalchemy import Connection, Engine, func, insert, or_, select, update
@@ -45,6 +52,7 @@ from app.integrations.github import GitHubPublisher, PublishFn, not_configured
 from app.integrations.infracost import run_infracost
 from app.integrations.llm import LLMConfigError, make_clients
 from app.models.tables import Run, RunEvent
+from app.runs import cleanup as container_cleanup
 from app.runs.states import RunStatus, assert_transition, can_transition
 from app.runs.steps import (
     HANDLERS,
@@ -75,6 +83,8 @@ DEFAULT_STALE_AFTER_S = 180.0
 DEFAULT_HEARTBEAT_S = 10.0
 DEFAULT_IDLE_S = 1.0
 DEFAULT_MAX_RECOVERIES = 3
+
+CleanupFn = Callable[[], object]
 
 
 def failure_target(status: RunStatus) -> RunStatus:
@@ -157,8 +167,10 @@ class Worker:
         heartbeat_s: float = DEFAULT_HEARTBEAT_S,
         idle_s: float = DEFAULT_IDLE_S,
         max_recoveries: int = DEFAULT_MAX_RECOVERIES,
+        cleanup: CleanupFn | None = None,  # None: no container cleanup (tests)
+        cleanup_interval_s: float = container_cleanup.DEFAULT_INTERVAL_S,
     ):
-        if min(stale_after_s, heartbeat_s, idle_s) <= 0 or max_recoveries < 0:
+        if min(stale_after_s, heartbeat_s, idle_s, cleanup_interval_s) <= 0 or max_recoveries < 0:
             raise ValueError("intervals must be positive and max_recoveries non-negative")
         # Leave room for two missed beats before another worker may take the run.
         if heartbeat_s * 3 > stale_after_s:
@@ -172,6 +184,9 @@ class Worker:
         self.idle_s = idle_s
         self.max_recoveries = max_recoveries
         self.last_heartbeat: Heartbeat | None = None  # for tests
+        self.cleanup = cleanup
+        self.cleanup_interval_s = cleanup_interval_s
+        self._next_cleanup: float | None = None  # monotonic; None: not yet run
 
     # --- status changes (always inside a caller's transaction) -------------
 
@@ -326,9 +341,24 @@ class Worker:
         self.process(claimed)
         return True
 
+    def maybe_cleanup(self, now: float) -> bool:
+        """Run the container cleanup if it is due at monotonic time `now`. True if it ran.
+
+        A failure is logged and never stops the worker: cleanup is housekeeping.
+        """
+        if self.cleanup is None or (self._next_cleanup is not None and now < self._next_cleanup):
+            return False
+        self._next_cleanup = now + self.cleanup_interval_s
+        try:
+            self.cleanup()
+        except Exception:  # noqa: BLE001 - logged with its traceback; the worker carries on
+            log.warning("container cleanup failed", exc_info=True, extra={"worker": self.id})
+        return True
+
     def run_forever(self, stop: threading.Event) -> None:
         log.info("worker started", extra={"worker": self.id})
         while not stop.is_set():
+            self.maybe_cleanup(monotonic())
             try:
                 worked = self.run_once()
             except SQLAlchemyError:
@@ -348,6 +378,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="seconds to wait when nothing is claimable (default 1)")
     p.add_argument("--max-recoveries", type=int, default=DEFAULT_MAX_RECOVERIES,
                    help="recoveries before a run is failed (default 3)")
+    p.add_argument("--cleanup-every", type=float, default=container_cleanup.DEFAULT_INTERVAL_S,
+                   help="seconds between orphaned-container sweeps (default 300)")
+    p.add_argument("--orphan-max-age", type=float, default=container_cleanup.DEFAULT_UNKNOWN_MAX_AGE_S,
+                   help="seconds before a container whose run is not in this database is removed "
+                        "(default 3600)")
     return p
 
 
@@ -396,9 +431,13 @@ def main(argv: list[str] | None = None) -> int:
         publish = not_configured
     engine = make_engine()
     try:
+        sweep = functools.partial(
+            container_cleanup.sweep, engine, stale_after=timedelta(seconds=args.stale_after),
+            unknown_max_age=timedelta(seconds=args.orphan_max_age))
         worker = Worker(engine, parse=parse, estimate=estimate, publish=publish,
                         stale_after_s=args.stale_after, heartbeat_s=args.heartbeat, idle_s=args.idle,
-                        max_recoveries=args.max_recoveries)
+                        max_recoveries=args.max_recoveries, cleanup=sweep,
+                        cleanup_interval_s=args.cleanup_every)
         worker.run_forever(threading.Event())
     except ValueError as exc:
         log.error("bad configuration: %s", exc)

@@ -83,7 +83,7 @@ flowchart LR
 Boundaries:
 
 - **API to worker:** no direct calls. The API inserts a `runs` row; the worker claims it. They share only the database.
-- **Worker to sandbox:** files go in and a single `result.json` comes out through the Docker archive API. The sandbox never receives credentials, the Docker socket, or a host path.
+- **Worker to sandbox:** files go in as a tar on the container's stdin and a single JSON result comes out on its stdout, over the Docker attach stream (Task 18; the archive API cannot write into a read-only root). The sandbox never receives credentials, the Docker socket, or a host path.
 - **LLM to system:** the LLM returns JSON that must pass a Pydantic schema. It never returns commands, file paths, or HCL in the MVP.
 - **Secrets:** the LLM key, Infracost key and GitHub token live only in the worker's environment. The GitHub token is never sent to the LLM, the sandbox, or the browser.
 
@@ -293,9 +293,9 @@ The threat is narrow because of section 6: generated files contain only template
 ### Per-run execution
 
 1. Worker creates a container from the image with a fixed entrypoint. No command comes from the LLM or the user, ever.
-2. Worker copies the `.tf` files in through the Docker archive API. No bind mounts, so no host path is exposed.
-3. `runner.py` runs a hard-coded argv list (no shell): `fmt`, `init -backend=false -input=false`, `validate -json`, `tflint --format=json`, `checkov --output json`. It writes one `result.json`.
-4. Worker copies `result.json` out, then force-removes the container.
+2. Worker attaches to the container and sends the `.tf` files as a tar on its stdin. No bind mounts, so no host path is exposed. (Task 18: the archive API refuses to copy into a read-only root, even into a tmpfs, so stdin replaced it.)
+3. `runner.py` writes the flat `*.tf` files into the `/work` tmpfs, then runs a hard-coded argv list (no shell): `fmt`, `init -backend=false -input=false`, `validate -json`, `checkov --output json`. It prints one JSON result on stdout; logs go to stderr.
+4. Worker reads the result from the attach stream, then force-removes the container. A worker sweep removes containers left by a dead worker (finished or stale run, or unknown run older than 1 h).
 
 ### Controls
 
@@ -304,12 +304,12 @@ The threat is narrow because of section 6: generated files contain only template
 | Network (container A) | `--network none` | Yes |
 | Network (container B, Infracost) | Egress allowed; holds only the Infracost key | Yes |
 | User | Non-root UID, `no-new-privileges`, `--cap-drop ALL` | Yes |
-| Resources | `--memory 1.5g`, `--cpus 1`, `--pids-limit 256` | Yes |
+| Resources | `--memory` 1608 MiB (1.5 GiB + every tmpfs, which counts toward the limit), `--cpus 1`, `--pids-limit 256` | Yes |
 | Timeout | 120 s wall clock, then kill and mark attempt failed | Yes |
 | Command safety | Argv arrays only, never `shell=True`, never string interpolation | Yes |
 | Input validation | Spec regexes; file names come from a fixed set, never from input | Yes |
 | Docker socket | Mounted into the worker only, never into a sandbox | Yes |
-| Read-only root filesystem + tmpfs | Needs a spike to combine with archive copy-in | P1 |
+| Read-only root filesystem + tmpfs | Sandbox: done in Task 18 (`/work` 32 MiB, `/tmp` 32 MiB, `/dev/shm` 8 MiB, noexec); files via stdin/stdout. Infracost container: not done (distroless, nothing inside can unpack stdin) | Yes (sandbox) |
 | Rootless Docker or gVisor (a stronger container runtime) | Removes the root-daemon risk | P2 |
 | Egress allowlist for container B | Only the pricing API host | P2 |
 
@@ -488,7 +488,7 @@ P0 is the smallest product where a prompt becomes a reviewed PR. Everything else
 - Eval suite: 25 prompts with expected specs, scored automatically
 - Replay mode: run the full demo from recorded LLM and Infracost responses
 - Cancellation, attempt diff view, GitHub OAuth login
-- Read-only sandbox filesystem, Docker socket proxy
+- Docker socket proxy (read-only sandbox filesystem: done in Task 18)
 - One extra component (SQS queue or static site)
 
 ### P2: not in these six weeks

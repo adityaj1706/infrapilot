@@ -76,10 +76,18 @@ def test_killed_worker_run_finishes_exactly_once(committed_engine, db_url, tmp_p
         assert orphans, "the killed worker's sandbox container should still exist"
         assert all(c.labels.get("infrapilot.sandbox") == "1" for c in orphans)
 
-        b = start_worker(db_url, log_b, "--stale-after", "3", "--heartbeat", "1", "--idle", "0.5")
+        orphan_ids = {c.id for c in orphans}
+
+        # --cleanup-every 1: worker B sweeps between its loops. It must keep A's
+        # container while B holds the run, and remove it once the run is finished.
+        b = start_worker(db_url, log_b, "--stale-after", "3", "--heartbeat", "1", "--idle", "0.5",
+                         "--cleanup-every", "1")
         wait_for(lambda: status() in ("READY", "FAILED", "CANCELED"), 240, "a final state",
                  [log_a, log_b])
         time.sleep(2)  # give a wrongly duplicated step time to show up
+        wait_for(lambda: not orphan_ids & {c.id for c in run_containers()}, 30,
+                 "the killed worker's container to be removed", [log_b])
+        assert "removed orphaned container" in log_b.read_text()
     finally:
         for p in (a, b):
             if p and p.poll() is None:

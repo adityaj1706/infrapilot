@@ -170,10 +170,12 @@ def test_run_reaches_ready_with_one_attempt_and_its_files(committed_engine):
         (passing().model_copy(update={"oom_killed": True}), "sandbox_oom", True),
         (SandboxResult(schema_version=1, steps=[_step("fmt"), _step("init"), _step("validate"),
                                                  _step("checkov", 2)]), "sandbox_error", True),
-        (SandboxError("result.json missing"), "sandbox_error", False),
+        (SandboxError("result missing"), "sandbox_error", False),
         (docker.errors.DockerException("daemon down"), "sandbox_unavailable", False),
+        (SandboxResult(schema_version=1, steps=[_step("unpack", 1)], disk_full=True), "sandbox_disk_full",
+         True),
     ],
-    ids=["fmt-fails", "timeout", "oom", "checkov-incomplete", "sandbox-error", "docker-down"],
+    ids=["fmt-fails", "timeout", "oom", "checkov-incomplete", "sandbox-error", "docker-down", "disk-full"],
 )
 def test_validating_failures_end_failed_with_class(committed_engine, outcome, cls, has_results):
     eng = committed_engine
