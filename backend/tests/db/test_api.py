@@ -923,3 +923,20 @@ def test_placeholder_publisher_returns_to_ready_and_allows_another_approval(clie
     # READY again, so the stream ends and another approval is accepted
     assert approve(client, run_id, ("A", "aws_s3_bucket.a", "ok")).status_code == 202
     assert run_row(committed_engine, run_id).error is None
+
+
+@pytest.mark.parametrize("reason,stored", [
+    (" \n  first line\nsecond line 　\t", "first line\nsecond line"),  # inner newline kept
+    (" " * 20 + "x" * 500 + "\n\n", "x" * 500),  # Unicode spaces never count toward 500
+])
+def test_multiline_and_unicode_whitespace_trimmed_before_limit(client, committed_engine, reason, stored):
+    run_id = ready_run(client, committed_engine, [blocker("A", "needs_user")])
+    assert approve(client, run_id, ("A", "aws_s3_bucket.a", reason)).status_code == 202
+    assert run_row(committed_engine, run_id).accepted_findings["findings"][0]["reason"] == stored
+
+
+@pytest.mark.parametrize("reason", [" 　\n\t\r", "   "])
+def test_unicode_only_whitespace_is_a_blank_reason(client, committed_engine, reason):
+    run_id = ready_run(client, committed_engine, [blocker("A", "needs_user")])
+    err = assert_error(approve(client, run_id, ("A", "aws_s3_bucket.a", reason)), 409, "approval_incomplete")
+    assert err["details"]["blank"] == [ref("A")]

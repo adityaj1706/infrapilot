@@ -160,3 +160,33 @@ def test_worst_case_stays_under_githubs_limit_and_says_what_it_left_out():
 def test_all_fit_when_short():
     md = build_pr_description(run(findings=[accepted(check_id=f"C{i}") for i in range(200)]))
     assert md.count("\n  - Reason: ") == 200 and "not shown" not in md
+
+
+def test_every_limit_near_the_boundary_is_respected(monkeypatch):
+    # Covers the step where not even the first finding fits but the note must:
+    # for each limit, the text fits, lines are whole, and shown + "N more" = all.
+    findings = [accepted(check_id=f"C{i}", reason="r" * 40) for i in range(12)]
+    full = build_pr_description(run(findings=findings))
+    import app.runs.pr_description as prd
+    note = len("\n12 more accepted findings not shown; see the run in InfraPilot for the full list.")
+    base = len(full) - sum(len(prd._accepted_line(f)) + 1 for f in findings) + 1
+    for limit in range(base + note, len(full) + 2):
+        monkeypatch.setattr(prd, "MAX_BODY_CHARS", limit)
+        md = build_pr_description(run(findings=findings))
+        assert len(md) <= limit, limit
+        shown = md.count("\n  - Reason: ")
+        if shown < 12:
+            assert f"\n{12 - shown} more accepted finding" in md, limit
+        else:
+            assert md == full
+        for line in md.splitlines():
+            if line.startswith("  - Reason: "):
+                assert line == "  - Reason: ` " + "r" * 40 + " `"
+    monkeypatch.setattr(prd, "MAX_BODY_CHARS", base + note)
+    assert build_pr_description(run(findings=findings)).count("\n  - Reason: ") == 0  # note only
+
+
+def test_an_approval_is_required():
+    # NULL accepted_findings (never approved, or lost in a downgrade) is not "nothing to accept"
+    with pytest.raises(TypeError):
+        PublishRun(id="x", prompt="p", spec=SPEC, cost=None)  # type: ignore[call-arg]

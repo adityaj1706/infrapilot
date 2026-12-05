@@ -7,6 +7,10 @@ Create Date: 2026-12-05
 Nullable JSONB with no default, constraint or index: NULL means "never
 approved". Adding a nullable column without a default does not rewrite the
 table, and dropping it is a metadata change, so both directions are cheap.
+
+Downgrade LOSES every stored acceptance: after 0001 and back to 0002 the column
+is NULL for all runs. NULL means "not approved" (the publisher refuses to build a
+description without an Approval), so such runs must be approved again.
 """
 from collections.abc import Sequence
 

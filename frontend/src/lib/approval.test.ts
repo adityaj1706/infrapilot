@@ -29,7 +29,7 @@ describe("blockersOf", () => {
 });
 
 describe("reasonError", () => {
-  it.each(["", "   ", "\n\t"])("refuses a blank reason %j", (t) => {
+  it.each(["", "   ", "\n\t", "\u00a0\u3000\n\t\r", "\u2028\u2029\u2003"])("refuses a blank reason %j", (t) => {
     expect(reasonError(t)).toMatch(/Write why/);
   });
   it("counts the limit after trimming", () => {
@@ -37,6 +37,10 @@ describe("reasonError", () => {
     expect(reasonError("x".repeat(MAX_REASON_CHARS + 1))).toMatch(/501/);
   });
   it("accepts a real reason", () => expect(reasonError("internal tool, no user data")).toBeNull());
+  it("trims Unicode spaces and keeps inner line breaks, like the API", () => {
+    expect(reasonError("\u2003".repeat(20) + "x".repeat(MAX_REASON_CHARS) + "\n\n")).toBeNull();
+    expect(reasonError("\u00a0 first line\nsecond line \u3000")).toBeNull();
+  });
 });
 
 describe("approvalState", () => {
