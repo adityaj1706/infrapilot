@@ -4,7 +4,7 @@ import globals from "globals";
 import tseslint from "typescript-eslint";
 
 export default tseslint.config(
-  { ignores: ["dist", "src/api/schema.d.ts"] },
+  { ignores: ["dist", "src/api/schema.d.ts", "playwright-report", "test-results"] },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   reactHooks.configs.flat.recommended,
@@ -18,5 +18,10 @@ export default tseslint.config(
         message: "Render text as React children. Only Shiki's escaped output may use raw HTML.",
       }],
     },
+  },
+  {
+    // Playwright runs these in Node.
+    files: ["e2e/**/*.ts", "playwright.config.ts"],
+    languageOptions: { globals: globals.node },
   },
 );

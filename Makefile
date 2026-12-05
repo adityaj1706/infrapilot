@@ -1,4 +1,4 @@
-.PHONY: install api web api-types test test-llm test-github eval test-integration test-acceptance test-db lint db migrate seed sandbox infracost lock-sandbox
+.PHONY: install api web api-types test test-e2e test-llm test-github eval test-integration test-acceptance test-db lint db migrate seed sandbox infracost lock-sandbox
 
 VENV := backend/.venv
 PY := $(VENV)/bin/python
@@ -47,6 +47,12 @@ test-integration: sandbox infracost
 # the priced cost test also needs network and INFRACOST_API_KEY (skipped without it).
 test-acceptance: sandbox infracost
 	cd backend && .venv/bin/python -m pytest -q -s -m "docker and db" tests/acceptance
+
+# Playwright end to end (frontend/e2e): replay-mode worker, real API, sandbox and PostgreSQL
+# (make db), on database <db>_e2e, API port 8001 and web port 5174. Fails if those ports
+# are taken; never reuses a running server. Downloads Chromium on first use.
+test-e2e: sandbox
+	cd frontend && (test -d node_modules || npm ci) && npx playwright install chromium && npx playwright test
 
 # Needs PostgreSQL (make db). Each session creates and drops its own <db>_<random>_test database.
 test-db:
