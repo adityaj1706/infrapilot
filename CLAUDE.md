@@ -111,12 +111,15 @@ PUBLISHING (`steps.publishing`, `app/integrations/github.py`, httpx, REST API
 repo's default branch, then opens or reuses the PR: PUBLISHED with `pr_url`,
 `pr_number`, `branch` and a `published` event; any failure goes back to READY with
 the error and a `publish_failed` event. Reruns reuse the branch, skip the commit when
-the tree is unchanged, and reuse the open PR. Only generated file names are ever
+the tree is unchanged, and reuse the open PR. Reruns build on the branch head (commits
+others pushed there are kept); a 422 on the ref update (branch moved) re-reads and
+rebuilds once, then READY `branch_changed`. Only generated file names are ever
 deleted from the folder. 401/403/404/invalid repo: no retry; 5xx, network errors and
 rate limits: 3 retries within 60 s. `Worker(publish=...)` is required; no
 `GITHUB_TOKEN`: one startup warning, publishes return "GitHub token not configured".
 `GET /runs/{id}/pr` returns `{url, number, branch}` or 404. `make test-github` opens a
-real PR (marker `github`; only `adityaj1706/infrapilot-sandbox-repo`). A system error
+real PR (marker `github`; only `adityaj1706/infrapilot-sandbox-repo`), then closes it and
+deletes its branch unless `KEEP_GITHUB_TEST_PR=1`. A system error
 or the recovery cap in PUBLISHING returns to READY (`worker.failure_target`). Every new run starts with a
 `created` event (API submit and enqueue, same transaction).
 Web (`make web`, `frontend/`): home (projects with an optional repository, prompt,
