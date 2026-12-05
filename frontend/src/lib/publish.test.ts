@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { RunOut } from "../api/client";
-import { prLink, publishProblem } from "./publish";
+import { MAX_DETAIL_CHARS, prLink, publishProblem } from "./publish";
 
 const PR = { url: "https://github.com/acme/infra/pull/7", number: 7, branch: "infrapilot/run-abc" };
 const err = (cls: string, message = "server says") => ({ state: "PUBLISHING", class: cls, message });
@@ -28,11 +28,25 @@ describe("publishProblem", () => {
     expect(publishProblem({ status: "READY", error: err("github_rate_limited") })?.message).toMatch(/Wait a few minutes/);
   });
 
-  it("falls back to the server's message for an unknown class", () => {
+  it("puts plain words first and the server's message under Details for an unknown class", () => {
     expect(publishProblem({ status: "READY", error: err("worker_error", "KeyError: 'x'") }))
-      .toEqual({ message: "KeyError: 'x'", detail: null });
+      .toEqual({ message: "Publishing failed. Try approving again.", detail: "KeyError: 'x'" });
     expect(publishProblem({ status: "READY", error: { state: "PUBLISHING", class: "x", message: "  " } }))
       .toEqual({ message: "Publishing failed. Try approving again.", detail: null });
+  });
+
+  it("caps the details at about 300 characters", () => {
+    const long = "x".repeat(1000);
+    const p = publishProblem({ status: "READY", error: err("github_error", long) });
+    expect(p?.detail).toHaveLength(MAX_DETAIL_CHARS);
+    expect(p?.detail?.endsWith("…")).toBe(true);
+    expect(publishProblem({ status: "READY", error: err("github_error", "x".repeat(300)) })?.detail).toHaveLength(300);
+  });
+
+  it("explains a branch that changed while publishing", () => {
+    expect(publishProblem({ status: "READY", error: err("branch_changed", "the branch changed while publishing; approve again") }))
+      .toEqual({ message: "Someone changed the pull request's branch while it was being updated. Approve again.",
+                 detail: "the branch changed while publishing; approve again" });
   });
 
   it("is only for READY runs whose error came from PUBLISHING", () => {

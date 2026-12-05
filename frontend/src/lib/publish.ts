@@ -22,13 +22,21 @@ const PLAIN: Record<string, string> = {
   github_rate_limited: "GitHub's rate limit was reached. Wait a few minutes, then approve again.",
   github_unavailable: "GitHub did not respond. Approve again in a moment.",
   no_changes: "The repository already has exactly these files, so there is nothing to propose.",
+  branch_changed: "Someone changed the pull request's branch while it was being updated. Approve again.",
   not_approved: "The approval was for an older version of the files. Review the findings and approve again.",
   publish_unavailable: "Publishing to GitHub was not available yet when this run was approved. Approve again.",
 };
 
+/** The server's message is shown under "Details", at most this many characters. */
+export const MAX_DETAIL_CHARS = 300;
+
 export interface PublishProblem {
-  message: string; // plain words
-  detail: string | null; // the server's own message, when it adds something
+  message: string; // plain words, shown first
+  detail: string | null; // the server's own message, capped; shown collapsed, as plain text
+}
+
+function cap(text: string): string {
+  return text.length <= MAX_DETAIL_CHARS ? text : text.slice(0, MAX_DETAIL_CHARS - 1) + "…";
 }
 
 /** Why the PR was not created, for a run that went back from PUBLISHING to READY. */
@@ -38,6 +46,7 @@ export function publishProblem(run: Pick<RunOut, "status" | "error">): PublishPr
   const cls = typeof e.class === "string" ? e.class : "";
   const server = typeof e.message === "string" && e.message.trim() ? e.message : null;
   const plain = PLAIN[cls];
-  if (!plain) return { message: server ?? "Publishing failed. Try approving again.", detail: null };
-  return { message: plain, detail: server };
+  // No plain words for this class: a generic sentence first, the server's text under Details.
+  if (!plain) return { message: "Publishing failed. Try approving again.", detail: server === null ? null : cap(server) };
+  return { message: plain, detail: server === null ? null : cap(server) };
 }

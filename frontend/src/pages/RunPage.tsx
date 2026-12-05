@@ -90,7 +90,13 @@ function ApproveBar({ run, groups, reasons, onApproved }: {
       {bounced && (
         <div className="rounded bg-amber-50 p-2 text-sm text-amber-900" role="status">
           <p>The pull request was not created. {bounced.message} Your reasons are kept.</p>
-          {bounced.detail && <p className="mt-1 text-xs text-amber-800">Details: {bounced.detail}</p>}
+          {bounced.detail && (
+            // Collapsed by default; React renders the text as plain text (never HTML).
+            <details className="mt-1 text-xs text-amber-800">
+              <summary className="cursor-pointer select-none">Details</summary>
+              <p className="mt-1 whitespace-pre-wrap break-words font-mono">{bounced.detail}</p>
+            </details>
+          )}
         </div>
       )}
       {problem && (
