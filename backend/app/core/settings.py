@@ -8,6 +8,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 from pydantic import SecretStr, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -80,10 +81,41 @@ class ApiSettings(BaseSettings):
     @classmethod
     def _exact(cls, v: tuple[str, ...]) -> tuple[str, ...]:
         for origin in v:
-            # A wildcard or a path would not match what browsers send; refuse it loudly.
-            if origin == "*" or not origin.startswith(("http://", "https://")) or origin.count("/") != 2:
-                raise ValueError(f"not an exact origin: {origin!r}")
+            if (problem := origin_problem(origin)) is not None:
+                raise ValueError(
+                    f"CORS_ORIGINS: {origin!r} is not an origin (scheme://host[:port]): {problem}")
         return v
+
+
+def origin_problem(origin: str) -> str | None:
+    """Why `origin` is not an exact browser origin, or None if it is one.
+
+    A browser sends Origin as scheme://host[:port] and nothing else, and CORS
+    compares it as a string: a path, a trailing slash or a wildcard would simply
+    never match, so a typo would silently block (or wrongly seem to allow) the UI.
+    """
+    try:
+        parts = urlsplit(origin)
+        port = parts.port  # raises ValueError for a non-numeric or out-of-range port
+    except ValueError as exc:
+        return f"unreadable ({exc})"
+    if parts.scheme not in ("http", "https"):
+        return "the scheme must be http or https"
+    if parts.username is not None or parts.password is not None:
+        return "it must not contain a user name or password"
+    if not parts.hostname:
+        return "it needs a host"
+    if any(c.isspace() for c in parts.netloc):
+        return "the host must not contain spaces"
+    if parts.netloc.endswith(":") and port is None:
+        return "the port is empty"
+    if parts.path:
+        return "it must not have a path (not even a trailing /)"
+    if parts.query or origin.endswith("?"):
+        return "it must not have a query"
+    if parts.fragment or origin.endswith("#"):
+        return "it must not have a fragment"
+    return None
 
 
 @lru_cache

@@ -6,9 +6,13 @@ import threading
 import uuid
 
 import pytest
-from sqlalchemy import func, insert, select
+from fastapi.testclient import TestClient
+from sqlalchemy import delete, func, insert, select, text
+from sqlalchemy.exc import IntegrityError
 
 from app.api import projects as projects_module
+from app.api import runs as runs_module
+from app.api.main import create_app
 from app.models.base import Base
 from app.models.seed import DEMO_USER_NAME
 from app.runs.steps import parse_stub
@@ -17,7 +21,6 @@ from tests.db.test_api import (
     artifacts,
     assert_error,
     attempts,
-    event_types,
     events,
     make_client,
     new_project,
@@ -39,6 +42,35 @@ def client(committed_engine):
         conn.execute(insert(users).values(name=DEMO_USER_NAME))
     with make_client(committed_engine) as c:
         yield c
+
+
+def capture_insert_errors(monkeypatch) -> list[str | None]:
+    """Record the PostgreSQL constraint name of every IntegrityError the submit's insert
+    raises (diag.constraint_name), then let it propagate unchanged."""
+    seen: list[str | None] = []
+    real = runs_module._insert_run
+
+    def wrapped(*args, **kwargs):
+        try:
+            return real(*args, **kwargs)
+        except IntegrityError as exc:
+            seen.append(getattr(getattr(exc.orig, "diag", None), "constraint_name", None))
+            raise
+
+    monkeypatch.setattr(runs_module, "_insert_run", wrapped)
+    return seen
+
+
+def before_insert(monkeypatch, action) -> None:
+    """Run `action` (committed) after submit's checks and just before its insert:
+    the window a concurrent delete can hit."""
+    real = runs_module._insert_run
+
+    def gap(*args, **kwargs):
+        action()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(runs_module, "_insert_run", gap)
 
 
 def retry(client, project_id, parent, prompt="a private bucket", key=None):
@@ -118,14 +150,19 @@ def test_only_a_replay_worker_labels_its_runs(client, committed_engine, replay):
     assert worker.run_once()
     body = client.get(f"/api/runs/{run_id}").json()
     assert body["status"] == "READY" and body["replay"] is replay
-    types = [t for t, _ in event_types(committed_engine, run_id)]
-    if replay:
-        # Written with QUEUED -> PARSING, so the label is there from the first transition.
-        assert types[1:3] == ["status", "replay"]
-        payload = dict(event_types(committed_engine, run_id))["replay"]
-        assert payload == {"message": "Replay mode: recorded responses"}
-    else:
-        assert "replay" not in types
+    with committed_engine.connect() as conn:
+        # xmin is the id of the transaction that inserted the row; events are never updated.
+        rows = conn.execute(text("SELECT type, payload, xmin::text AS tx FROM run_events "
+                                 "WHERE run_id = :r"), {"r": run_id}).all()
+    labels = [r for r in rows if r.type == "replay"]
+    if not replay:
+        assert labels == []
+        return
+    assert len(labels) == 1
+    assert labels[0].payload == {"message": "Replay mode: recorded responses"}
+    claim = [r for r in rows if r.type == "status" and r.payload == {"from": "QUEUED", "to": "PARSING"}]
+    assert len(claim) == 1
+    assert labels[0].tx == claim[0].tx  # written by the claim's own transaction
 
 
 # --- delete --------------------------------------------------------------------------
@@ -250,6 +287,7 @@ def test_submit_racing_a_delete_that_locked_first_is_404_and_leaves_nothing(
         return real_delete(table)
 
     monkeypatch.setattr(projects_module, "delete", paused_delete)
+    seen = capture_insert_errors(monkeypatch)
     result: dict = {}
     d = threading.Thread(target=lambda: result.update(d=client.delete(f"/api/projects/{pid}")))
     d.start()
@@ -261,10 +299,52 @@ def test_submit_racing_a_delete_that_locked_first_is_404_and_leaves_nothing(
     d.join(10)
     s.join(10)
     assert result["d"].status_code == 204
+    assert seen == ["fk_runs_project_id_projects"]  # PostgreSQL's own report, by name
     assert_error(result["s"], 404, "not_found")
     with committed_engine.connect() as conn:
         assert conn.scalar(select(func.count()).select_from(runs)) == 0
         assert conn.scalar(select(func.count()).select_from(events)) == 0
+
+
+def test_a_parent_deleted_before_the_insert_is_422_while_the_project_remains(
+        client, committed_engine, monkeypatch):
+    """The parent passed the check, then went away (the project stays): the insert fails
+    on the parent foreign key, and the answer is 422 invalid_parent_run, not 404 or 500."""
+    pid = new_project(client)
+    parent = submit(client, pid).json()["run_id"]
+    finish(committed_engine, parent)
+
+    def drop_parent():
+        with committed_engine.begin() as conn:
+            conn.execute(delete(runs).where(runs.c.id == parent))
+
+    before_insert(monkeypatch, drop_parent)
+    seen = capture_insert_errors(monkeypatch)
+    assert_error(retry(client, pid, parent), 422, "invalid_parent_run")
+    assert seen == ["fk_runs_parent_run_id_runs"]
+    with committed_engine.connect() as conn:
+        assert conn.scalar(select(func.count()).select_from(runs).where(runs.c.project_id == pid)) == 0
+    assert client.get("/api/projects").json()[0]["id"] == pid  # the project is still there
+
+
+def test_any_other_integrity_error_on_submit_stays_a_500(committed_engine, monkeypatch):
+    """Only the two foreign keys and the two unique indexes are explained; anything else
+    is a bug, answered with the generic 500 (and logged), never mapped to 404 or 422."""
+    with committed_engine.begin() as conn:
+        conn.execute(insert(users).values(name=DEMO_USER_NAME))
+
+    def bad_insert(engine, project_id, prompt, key, parent):
+        with engine.begin() as conn:  # violates the status CHECK constraint
+            conn.execute(insert(runs).values(project_id=project_id, prompt=prompt, status="BOGUS"))
+
+    monkeypatch.setattr(runs_module, "_insert_run", bad_insert)
+    seen = capture_insert_errors(monkeypatch)
+    with TestClient(create_app(committed_engine), raise_server_exceptions=False) as c:
+        pid = new_project(c)
+        assert_error(submit(c, pid), 500, "internal_error")
+    assert seen == ["ck_runs_status"]
+    with committed_engine.connect() as conn:
+        assert conn.scalar(select(func.count()).select_from(runs)) == 0
 
 
 def test_delete_racing_a_submit_that_inserted_first_is_busy(client, committed_engine):

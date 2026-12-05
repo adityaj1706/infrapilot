@@ -1,6 +1,7 @@
 # Replay recordings (REPLAY_MODE=1)
 
-Real responses, recorded once on 2026-12-05, replayed by `app/integrations/replay.py`.
+Real responses, replayed by `app/integrations/replay.py`. The spec was recorded once with
+gemini-3.6-flash (2026-12-05); replay mode calls no model, and no Infracost or GitHub API either.
 
 | File | What | How it was recorded |
 |---|---|---|
