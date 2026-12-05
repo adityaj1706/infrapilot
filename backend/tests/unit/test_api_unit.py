@@ -43,6 +43,50 @@ def test_preflight_from_another_origin_is_refused(origin):
     assert "access-control-allow-origin" not in r.headers
 
 
+def test_preflight_allows_delete_from_an_allowed_origin():
+    headers = {**PREFLIGHT, "Access-Control-Request-Method": "DELETE"}
+    r = client().options("/api/projects/1", headers=headers)
+    assert r.status_code == 200
+    assert "DELETE" in {m.strip() for m in r.headers["access-control-allow-methods"].split(",")}
+
+
+def test_preflight_refuses_a_method_not_listed():
+    headers = {**PREFLIGHT, "Access-Control-Request-Method": "PUT"}
+    assert client().options("/api/projects/1", headers=headers).status_code == 400
+
+
+def test_cors_origins_setting_replaces_the_defaults(monkeypatch):
+    """The e2e API (CORS_ORIGINS=http://localhost:5174) allows that origin and no other."""
+    monkeypatch.setenv("CORS_ORIGINS", "http://localhost:5174")
+    c = TestClient(create_app())
+    ok = c.options("/api/projects/1/runs", headers={**PREFLIGHT, "Origin": "http://localhost:5174"})
+    assert ok.status_code == 200 and ok.headers["access-control-allow-origin"] == "http://localhost:5174"
+    dev = c.options("/api/projects/1/runs", headers=PREFLIGHT)  # the dev server's 5173
+    assert dev.status_code == 400 and "access-control-allow-origin" not in dev.headers
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("http://localhost:5174", ("http://localhost:5174",)),
+    (" http://a:1 , https://b.example ,", ("http://a:1", "https://b.example")),
+])
+def test_cors_origins_parse_a_comma_separated_list(monkeypatch, value, expected):
+    from app.core.settings import ApiSettings
+
+    monkeypatch.setenv("CORS_ORIGINS", value)
+    assert ApiSettings(_env_file=None).cors_origins == expected
+
+
+@pytest.mark.parametrize("value", ["", " , ", "*", "localhost:5174", "http://localhost:5174/"])
+def test_cors_origins_refuse_anything_but_exact_origins(monkeypatch, value):
+    from pydantic import ValidationError
+
+    from app.core.settings import ApiSettings
+
+    monkeypatch.setenv("CORS_ORIGINS", value)
+    with pytest.raises(ValidationError):
+        ApiSettings(_env_file=None)
+
+
 def test_preflight_with_an_unlisted_header_is_refused():
     headers = {**PREFLIGHT, "Access-Control-Request-Headers": "x-secret"}
     assert client().options("/api/projects/1/runs", headers=headers).status_code == 400

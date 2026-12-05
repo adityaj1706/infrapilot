@@ -742,7 +742,7 @@ def test_key_lookup_wins_even_if_the_active_index_is_reported(client, committed_
     pid = new_project(client)
     run_id = submit(client, pid, key="k").json()["run_id"]
     with committed_engine.connect() as conn:
-        replay = runs_module._explain_conflict(conn, pid, "a private bucket", "k",
+        replay = runs_module._explain_conflict(conn, pid, "a private bucket", "k", None,
                                                runs_module.ONE_ACTIVE_INDEX)
     assert str(replay.run_id) == run_id
 

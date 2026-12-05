@@ -18,14 +18,17 @@ from sqlalchemy import Engine
 from app.api import errors, events, projects, runs
 from app.api.events import DEFAULT_KEEPALIVE_S, DEFAULT_POLL_S
 from app.api.schemas import ErrorBody
+from app.core.settings import ApiSettings
 
-# The Vite dev server, by either host name (a browser treats them as different origins).
-VITE_DEV_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"]
+ALLOWED_METHODS = ["GET", "POST", "DELETE"]
 
 
 def create_app(engine: Engine | None = None, *, sse_poll_s: float = DEFAULT_POLL_S,
-               sse_keepalive_s: float = DEFAULT_KEEPALIVE_S) -> FastAPI:
-    """Build the app. Tests pass their own engine; otherwise one is made from DATABASE_URL."""
+               sse_keepalive_s: float = DEFAULT_KEEPALIVE_S,
+               cors_origins: list[str] | None = None) -> FastAPI:
+    """Build the app. Tests pass their own engine; otherwise one is made from DATABASE_URL.
+    CORS origins come from CORS_ORIGINS (default: the Vite dev server on 5173)."""
+    origins = list(ApiSettings().cors_origins) if cors_origins is None else cors_origins
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -51,8 +54,8 @@ def create_app(engine: Engine | None = None, *, sse_poll_s: float = DEFAULT_POLL
     app.add_middleware(errors.CatchUnhandled)
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=VITE_DEV_ORIGINS,
-        allow_methods=["GET", "POST"],
+        allow_origins=origins,
+        allow_methods=ALLOWED_METHODS,
         allow_headers=["Content-Type", "Idempotency-Key", "Last-Event-ID"],
     )
     errors.install(app)

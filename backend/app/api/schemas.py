@@ -72,6 +72,8 @@ class ProjectWithLastRun(ProjectOut):
 
 class RunCreate(_Body):
     prompt: str = Field(min_length=1, max_length=MAX_PROMPT_CHARS)
+    # Retry: the run this one repeats. Must be a run of the same project (422 otherwise).
+    parent_run_id: uuid.UUID | None = None
 
     @field_validator("prompt")
     @classmethod
@@ -108,6 +110,7 @@ class PullRequestOut(BaseModel):
 class RunOut(BaseModel):
     id: uuid.UUID
     project_id: int
+    parent_run_id: uuid.UUID | None  # set on a retry: the run it repeats
     status: RunStatus
     prompt: str
     spec: dict[str, Any] | None
@@ -121,6 +124,8 @@ class RunOut(BaseModel):
     cancel_requested: bool
     accepted_findings: Approval | None  # set at approval; null if never approved
     pr: PullRequestOut | None  # set when the run is PUBLISHED
+    # Processed by a REPLAY_MODE worker: recorded LLM and cost responses, fake PR.
+    replay: bool
     created_at: datetime
     updated_at: datetime
 
@@ -181,7 +186,8 @@ class RunEventOut(BaseModel):
 
     id: int
     # "created", "status", "parsed", "repair", "repair_stopped", "cost", "cancel_requested", "recovered",
-    # "approved", "published", "publish_failed" ("publish_unavailable" in runs from before Task 17)
+    # "approved", "published", "publish_failed" ("publish_unavailable" in runs from before Task 17),
+    # "replay" (REPLAY_MODE worker)
     type: str
     payload: dict[str, Any]
     created_at: datetime
