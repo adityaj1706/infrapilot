@@ -12,6 +12,12 @@ describe("formatEvent", () => {
       .toEqual({ title: "Pull request not created", detail: "GitHub rejected the token (401)", tone: "bad" });
   });
 
+  it("labels a replayed run so it is never taken for a real one", () => {
+    const e = formatEvent(ev("replay", { message: "Replay mode: recorded responses" }));
+    expect(e.title).toBe("Replay mode: recorded responses");
+    expect(e.detail).toContain("fake pull request");
+  });
+
   it("formats the created event as the start at QUEUED", () => {
     expect(formatEvent(ev("created", { status: "QUEUED" }))).toEqual(
       { title: "Queued", detail: "Run created", tone: "neutral" });

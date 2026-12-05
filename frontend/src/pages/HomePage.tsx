@@ -1,7 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useState } from "react";
 import { Link, useNavigate } from "react-router";
-import { ApiError, api } from "../api/client";
+import { ApiError, type ProjectWithLastRun, api } from "../api/client";
+import { DeleteProjectDialog } from "../components/DeleteProjectDialog";
 import { StatusBadge } from "../components/StatusBadge";
 import { MAX_REPO_CHARS, repoError, repoValue } from "../lib/project";
 
@@ -34,6 +35,7 @@ export function HomePage() {
   const [newRepo, setNewRepo] = useState("");
   const repoProblem = repoError(newRepo);
   const [prompt, setPrompt] = useState("");
+  const [deleting, setDeleting] = useState<ProjectWithLastRun | null>(null);
 
   const projectId = chosen ?? projects.data?.[0]?.id ?? null;
 
@@ -87,9 +89,13 @@ export function HomePage() {
                 </span>
                 {p.last_run && <StatusBadge status={p.last_run.status} />}
               </button>
-              {p.id === projectId && p.last_run && (
-                <Link className="ml-3 text-xs text-slate-600 underline" to={`/runs/${p.last_run.id}`}>Latest run</Link>
-              )}
+              <span className="ml-3 flex gap-3 text-xs">
+                {p.id === projectId && p.last_run && (
+                  <Link className="text-slate-600 underline" to={`/runs/${p.last_run.id}`}>Latest run</Link>
+                )}
+                <button type="button" onClick={() => setDeleting(p)} aria-label={`Delete project ${p.name}`}
+                  className="text-red-700 underline">Delete</button>
+              </span>
             </li>
           ))}
         </ul>
@@ -123,6 +129,13 @@ export function HomePage() {
           )}
         </form>
         {create.error && <p className="mt-1 text-sm text-red-700">{create.error.message}</p>}
+        {deleting && (
+          <DeleteProjectDialog project={deleting} onClose={() => setDeleting(null)}
+            onDeleted={() => {
+              if (chosen === deleting.id) setChosen(null); // fall back to the first remaining project
+              setDeleting(null);
+            }} />
+        )}
       </section>
 
       <section>

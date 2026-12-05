@@ -61,12 +61,15 @@ export const api = {
   listProjects: () => request<ProjectWithLastRun[]>("/projects"),
   createProject: (name: string, githubRepo: string | null) =>
     request<ProjectOut>("/projects", { method: "POST", body: { name, github_repo: githubRepo } }),
-  submitRun: (projectId: number, prompt: string, idempotencyKey: string) =>
+  /** `parentRunId`: a retry of that run (same project). */
+  submitRun: (projectId: number, prompt: string, idempotencyKey: string, parentRunId?: string) =>
     request<RunAccepted>(`/projects/${projectId}/runs`, {
       method: "POST",
-      body: { prompt },
+      body: parentRunId ? { prompt, parent_run_id: parentRunId } : { prompt },
       headers: { "Idempotency-Key": idempotencyKey },
     }),
+  /** 204 on success; 409 project_busy (details.active_run_ids) while a run is active. */
+  deleteProject: (projectId: number) => request<null>(`/projects/${projectId}`, { method: "DELETE" }),
   getRun: (runId: string) => request<RunOut>(`/runs/${encodeURIComponent(runId)}`),
   getFiles: (runId: string, attempt?: number) =>
     request<RunFiles>(`/runs/${encodeURIComponent(runId)}/files${attempt ? `?attempt=${attempt}` : ""}`),

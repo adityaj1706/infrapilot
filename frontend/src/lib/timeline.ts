@@ -108,6 +108,10 @@ export function formatEvent(event: RunEvent, spec?: Record<string, unknown> | nu
     case "publish_failed":
     case "publish_unavailable": // runs approved before Task 17
       return { title: "Pull request not created", detail: str(p, "message"), tone: "bad" };
+    case "replay":
+      return { title: "Replay mode: recorded responses",
+               detail: "Recorded LLM and cost answers and a fake pull request; the sandbox checks are real.",
+               tone: "muted" };
     case "recovered":
       return {
         title: "Recovered after a worker stopped",

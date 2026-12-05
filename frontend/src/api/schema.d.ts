@@ -22,6 +22,36 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{project_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete Project
+         * @description Delete a project with all its runs, unless one of them is active (409 project_busy).
+         *
+         *     One transaction, locks in a fixed order:
+         *     1. The project row, FOR UPDATE. A concurrent submit's insert takes FOR KEY SHARE on
+         *        this row (its foreign key check), which conflicts: if the insert came first we
+         *        wait for it and step 2 sees its run; if we came first, the insert waits, then
+         *        fails its foreign key check once we commit (submit answers 404).
+         *     2. Every run of the project, FOR UPDATE, so an approve cannot move a READY run to
+         *        PUBLISHING (active) between our check and the delete.
+         *     Runs, attempts, artifacts and events go with the project through ON DELETE CASCADE.
+         *     Pull requests already opened on GitHub are not touched.
+         */
+        delete: operations["delete_project_api_projects__project_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{project_id}/runs": {
         parameters: {
             query?: never;
@@ -477,6 +507,8 @@ export interface components {
         RunCreate: {
             /** Prompt */
             prompt: string;
+            /** Parent Run Id */
+            parent_run_id?: string | null;
         };
         /**
          * RunEventOut
@@ -527,6 +559,8 @@ export interface components {
             id: string;
             /** Project Id */
             project_id: number;
+            /** Parent Run Id */
+            parent_run_id: string | null;
             status: components["schemas"]["RunStatus"];
             /** Prompt */
             prompt: string;
@@ -554,6 +588,8 @@ export interface components {
             cancel_requested: boolean;
             accepted_findings: components["schemas"]["Approval"] | null;
             pr: components["schemas"]["PullRequestOut"] | null;
+            /** Replay */
+            replay: boolean;
             /**
              * Created At
              * Format: date-time
@@ -652,6 +688,44 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ProjectOut"];
                 };
+            };
+            /** @description Client Error */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Server Error */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    delete_project_api_projects__project_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Client Error */
             "4XX": {

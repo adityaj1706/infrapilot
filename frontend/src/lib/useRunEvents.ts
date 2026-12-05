@@ -59,9 +59,11 @@ export function useRunEvents(runId: string) {
     });
     es.onerror = () => {
       if (es.readyState === EventSource.CLOSED) {
-        // The browser will not retry (e.g. a 404 or a non-SSE response).
+        // The browser will not retry (e.g. a 404 or a non-SSE response). Refetch the
+        // run too: if it was deleted, the page then says so instead of "Live updates stopped".
         clearHint();
         setConnection("failed");
+        void refreshRun();
         return;
       }
       // CONNECTING: the browser is retrying. Only say so if it takes a while.

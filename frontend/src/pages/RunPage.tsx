@@ -16,6 +16,7 @@ import {
 import { type FindingGroups, groupFindings, tabLabel } from "../lib/findingGroups";
 import { prLink, publishProblem } from "../lib/publish";
 import { formatElapsed, isCancelable, isSettled } from "../lib/status";
+import { isNotFound } from "../lib/errors";
 import { useRunEvents } from "../lib/useRunEvents";
 
 function useNow(ticking: boolean): number {
@@ -66,6 +67,7 @@ function PublishedBar({ run }: { run: RunOut }) {
         #{pr.number}
       </a>{" "}
       on branch <code className="font-mono">{pr.branch}</code>
+      {run.replay && <span className="ml-2 font-medium">(replay mode: not a real pull request)</span>}
     </footer>
   );
 }
@@ -152,6 +154,16 @@ function RunView({ runId }: { runId: string }) {
   const [typed, setTyped] = useState<Reasons>({});
 
   if (run.isPending) return <p className="text-sm text-slate-500">Loading run…</p>;
+  // Deleted with its project (or never existed). The query does not retry a 4xx, and a
+  // deleted run's event stream ends by itself, so nothing keeps polling.
+  if (isNotFound(run.error)) {
+    return (
+      <div className="rounded border border-slate-300 bg-white p-4 text-sm" role="status">
+        <p className="font-medium">This run no longer exists.</p>
+        <p className="mt-1 text-slate-600">Its project may have been deleted. <Link className="underline" to="/">Back to projects</Link></p>
+      </div>
+    );
+  }
   if (run.error) return <p className="text-sm text-red-700">{run.error.message}</p>;
   const r = run.data;
   // Only the settled run's last attempt is final: earlier auto_fix findings were sent to repair.
@@ -169,6 +181,12 @@ function RunView({ runId }: { runId: string }) {
 
   return (
     <div className="space-y-4">
+      {r.replay && (
+        <div className="rounded border-2 border-dashed border-violet-500 bg-violet-50 p-2 text-sm text-violet-950" role="status">
+          <span className="font-semibold">Replay mode: recorded responses.</span>{" "}
+          The parse, cost estimate and pull request are recorded or fake; the sandbox checks are real.
+        </div>
+      )}
       <header className="space-y-2 rounded border border-slate-200 bg-white p-4">
         <div className="flex flex-wrap items-center gap-3">
           <StatusBadge status={r.status} />
@@ -185,6 +203,11 @@ function RunView({ runId }: { runId: string }) {
           <span className="ml-auto"><CancelButton run={r} /></span>
         </div>
         <p className="whitespace-pre-wrap font-mono text-sm">{r.prompt}</p>
+        {r.parent_run_id && (
+          <p className="text-xs text-slate-600">
+            Retry of <Link className="underline" to={`/runs/${r.parent_run_id}`}>run {r.parent_run_id.slice(0, 8)}</Link>
+          </p>
+        )}
       </header>
 
       <div className="grid gap-4 md:grid-cols-[18rem_1fr]">
