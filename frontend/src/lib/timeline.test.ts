@@ -5,6 +5,13 @@ const ev = (type: string, payload: Record<string, unknown>): RunEvent =>
   ({ id: 1, type, payload, created_at: "2026-12-01T10:00:00Z" });
 
 describe("formatEvent", () => {
+  it("formats publishing: the PR opened, or why not", () => {
+    expect(formatEvent(ev("published", { url: "https://github.com/a/b/pull/7", number: 7, branch: "infrapilot/run-abc" })))
+      .toEqual({ title: "Pull request opened", detail: "#7 on infrapilot/run-abc", tone: "ok" });
+    expect(formatEvent(ev("publish_failed", { class: "github_auth", message: "GitHub rejected the token (401)" })))
+      .toEqual({ title: "Pull request not created", detail: "GitHub rejected the token (401)", tone: "bad" });
+  });
+
   it("formats the created event as the start at QUEUED", () => {
     expect(formatEvent(ev("created", { status: "QUEUED" }))).toEqual(
       { title: "Queued", detail: "Run created", tone: "neutral" });

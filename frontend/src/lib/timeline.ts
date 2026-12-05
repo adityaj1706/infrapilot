@@ -101,8 +101,13 @@ export function formatEvent(event: RunEvent, spec?: Record<string, unknown> | nu
       return { title: "Approved for a pull request",
                detail: n === 0 ? "no open findings" : `${plural(n, "finding")} accepted with a reason`, tone: "ok" };
     }
-    case "publish_unavailable":
-      return { title: "Pull request not created", detail: str(p, "message"), tone: "muted" };
+    case "published": {
+      const n = num(p, "number");
+      return { title: "Pull request opened", detail: `#${n} on ${str(p, "branch") ?? "its branch"}`, tone: "ok" };
+    }
+    case "publish_failed":
+    case "publish_unavailable": // runs approved before Task 17
+      return { title: "Pull request not created", detail: str(p, "message"), tone: "bad" };
     case "recovered":
       return {
         title: "Recovered after a worker stopped",

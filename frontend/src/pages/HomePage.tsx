@@ -3,6 +3,7 @@ import { type FormEvent, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { ApiError, api } from "../api/client";
 import { StatusBadge } from "../components/StatusBadge";
+import { MAX_REPO_CHARS, repoError, repoValue } from "../lib/project";
 
 // The Task 10 demo prompts. Services are supported too (Task 13).
 export const EXAMPLE_PROMPTS = [
@@ -30,14 +31,17 @@ export function HomePage() {
   const projects = useQuery({ queryKey: ["projects"], queryFn: api.listProjects });
   const [chosen, setChosen] = useState<number | null>(null);
   const [newName, setNewName] = useState("");
+  const [newRepo, setNewRepo] = useState("");
+  const repoProblem = repoError(newRepo);
   const [prompt, setPrompt] = useState("");
 
   const projectId = chosen ?? projects.data?.[0]?.id ?? null;
 
   const create = useMutation({
-    mutationFn: (name: string) => api.createProject(name),
+    mutationFn: (v: { name: string; repo: string | null }) => api.createProject(v.name, v.repo),
     onSuccess: (p) => {
       setNewName("");
+      setNewRepo("");
       setChosen(p.id);
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
     },
@@ -56,7 +60,7 @@ export function HomePage() {
 
   const onCreate = (e: FormEvent) => {
     e.preventDefault();
-    if (newName.trim() && !create.isPending) create.mutate(newName.trim());
+    if (newName.trim() && !repoProblem && !create.isPending) create.mutate({ name: newName.trim(), repo: repoValue(newRepo) });
   };
   const onSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -77,7 +81,10 @@ export function HomePage() {
                 onClick={() => setChosen(p.id)}
                 className={`flex w-full items-center justify-between gap-2 rounded border px-3 py-2 text-left text-sm ${p.id === projectId ? "border-slate-800 bg-white" : "border-slate-200 hover:bg-white"}`}
               >
-                <span className="truncate font-medium">{p.name}</span>
+                <span className="min-w-0">
+                  <span className="block truncate font-medium">{p.name}</span>
+                  <span className="block truncate text-xs text-slate-500">{p.github_repo ?? "no GitHub repository"}</span>
+                </span>
                 {p.last_run && <StatusBadge status={p.last_run.status} />}
               </button>
               {p.id === projectId && p.last_run && (
@@ -87,18 +94,33 @@ export function HomePage() {
           ))}
         </ul>
         {projects.data?.length === 0 && <p className="text-sm text-slate-500">No projects yet. Create one below.</p>}
-        <form onSubmit={onCreate} className="mt-3 flex gap-2">
+        <form onSubmit={onCreate} className="mt-3 space-y-2">
           <input
             value={newName}
             onChange={(e) => setNewName(e.target.value)}
             maxLength={100}
             placeholder="New project name"
-            className="min-w-0 flex-1 rounded border border-slate-300 px-2 py-1 text-sm"
+            aria-label="New project name"
+            className="w-full rounded border border-slate-300 px-2 py-1 text-sm"
           />
-          <button type="submit" disabled={!newName.trim() || create.isPending}
-            className="rounded border border-slate-800 px-3 py-1 text-sm disabled:opacity-40">
-            Create
-          </button>
+          <div className="flex gap-2">
+            <input
+              value={newRepo}
+              onChange={(e) => setNewRepo(e.target.value)}
+              maxLength={MAX_REPO_CHARS}
+              placeholder="GitHub repository (owner/name)"
+              aria-label="GitHub repository"
+              className="min-w-0 flex-1 rounded border border-slate-300 px-2 py-1 text-sm"
+            />
+            <button type="submit" disabled={!newName.trim() || repoProblem !== null || create.isPending}
+              className="rounded border border-slate-800 px-3 py-1 text-sm disabled:opacity-40">
+              Create
+            </button>
+          </div>
+          {repoProblem && <p className="text-xs text-red-700">{repoProblem}</p>}
+          {!repoProblem && !newRepo.trim() && (
+            <p className="text-xs text-slate-500">Optional, but needed to open a pull request.</p>
+          )}
         </form>
         {create.error && <p className="mt-1 text-sm text-red-700">{create.error.message}</p>}
       </section>

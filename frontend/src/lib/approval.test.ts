@@ -97,4 +97,9 @@ describe("explainApproveError", () => {
     expect(explainApproveError(new ApiError(409, "not_ready", "x", { status: "PUBLISHING" })).message).toMatch(/PUBLISHING/);
     expect(explainApproveError(new ApiError(0, "network_error", "Cannot reach the API")).message).toBe("Cannot reach the API");
   });
+  it("explains a project without a GitHub repository", () => {
+    const p = explainApproveError(new ApiError(409, "no_github_repo", "no repo", {}));
+    expect(p.message).toMatch(/no GitHub repository/);
+    expect(p.items).toEqual([]);
+  });
 });
