@@ -1,3 +1,19 @@
+# The whole demo: `docker compose up`, then open http://localhost:8080.
+#
+# Replay mode by default (recorded Gemini and Infracost answers, a fake pull
+# request; the sandbox, repair loop and approval gate are real), so it needs no
+# keys. Real mode: put REPLAY_MODE=0 and your keys in .env (README, "Real mode").
+#
+# `make db` still starts only the database, for the `make api` / `make web` flow.
+
+x-backend: &backend
+  build: ./backend
+  image: infrapilot-backend:dev
+  environment: &backend-env
+    # The compose network's database, never a DATABASE_URL from .env (that one
+    # points at localhost for `make api`). Throwaway local credentials.
+    DATABASE_URL: postgresql+psycopg://infrapilot:infrapilot@db:5432/infrapilot
+
 services:
   db:
     image: postgres:16
@@ -6,7 +22,7 @@ services:
       POSTGRES_PASSWORD: infrapilot
       POSTGRES_DB: infrapilot
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${DB_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -15,7 +31,102 @@ services:
       timeout: 3s
       retries: 10
 
-# api, worker and frontend services are added in week 2.
+  # One-shot: schema, then the demo user (both idempotent). Everything else waits for it.
+  migrate:
+    <<: *backend
+    command: ["sh", "-c", "alembic upgrade head && python -m app.models.seed"]
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  # Reads and writes the database only (invariant 7): no secrets, no Docker socket.
+  api:
+    <<: *backend
+    environment:
+      <<: *backend-env
+      CORS_ORIGINS: http://localhost:8080,http://127.0.0.1:8080
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/openapi.json', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: on-failure:3
+
+  # The only service with the Docker socket, and the only one with keys.
+  #
+  # WARNING: the Docker socket is root-equivalent on the host. Whoever can talk
+  # to it can start a privileged container that mounts /. The worker needs it to
+  # start the sandbox and cost containers; it passes them only fixed settings
+  # (app/sandbox/runner.py, app/integrations/infracost.py). Neither the API, the
+  # web server nor any sandbox container gets it.
+  worker:
+    <<: *backend
+    command: ["python", "-m", "app.runs.worker"]
+    environment:
+      <<: *backend-env
+      REPLAY_MODE: ${REPLAY_MODE:-1}
+      LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-gemini-3.6-flash}
+      LLM_FALLBACK_MODEL: ${LLM_FALLBACK_MODEL:-}
+      INFRACOST_API_KEY: ${INFRACOST_API_KEY:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+    volumes:
+      - ${DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock
+    # The image runs as uid 10002. The socket's group must be one of its groups:
+    # root (0) on Docker Desktop; on Linux, the docker group:
+    # DOCKER_GID=$(stat -c %g /var/run/docker.sock).
+    group_add:
+      - "${DOCKER_GID:-0}"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      sandbox-image:
+        condition: service_completed_successfully
+      infracost-image:
+        condition: service_completed_successfully
+    restart: on-failure:3
+
+  web:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_BASE: http://127.0.0.1:${API_PORT:-8000}/api
+    image: infrapilot-web:dev
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: on-failure:3
+
+  # Build-only services: compose builds the two images the worker starts
+  # containers from, under the tags the code uses. Each then runs its tool's
+  # version command once (no network) and exits, as a smoke check.
+  sandbox-image:
+    build: ./sandbox
+    image: infrapilot-sandbox:dev
+    # amd64 only (the provider mirror is linux_amd64); emulated on Apple Silicon.
+    platform: linux/amd64
+    entrypoint: ["terraform", "version"]
+    network_mode: none
+    read_only: true
+    restart: "no"
+
+  infracost-image:
+    build: ./infracost
+    image: infrapilot-infracost:dev
+    # Native: the release has amd64 and arm64 binaries (no `platform`, unlike the sandbox).
+    entrypoint: ["/usr/local/bin/infracost", "--version"]
+    network_mode: none
+    read_only: true
+    restart: "no"
 
 volumes:
   pgdata:
