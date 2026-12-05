@@ -61,12 +61,47 @@ def test_upgrade_downgrade_upgrade(alembic_cfg: Config, engine: Engine):
     } <= run_indexes
     assert "ix_run_events_run_id_id" in {i["name"] for i in insp.get_indexes("run_events")}
 
+    assert "accepted_findings" in _run_columns(engine)  # 0002 ran
+    with engine.connect() as conn:
+        assert conn.scalar(text("SELECT version_num FROM alembic_version")) == "0002"
+
     # The migration builds what the models describe (columns, types, keys, indexes).
     command.check(cfg)
 
     command.downgrade(cfg, "base")
     command.upgrade(cfg, "head")
     assert TABLES <= set(inspect(engine).get_table_names())
+
+
+def _run_columns(engine: Engine) -> set[str]:
+    return {c["name"] for c in inspect(engine).get_columns("runs")}
+
+
+def test_0002_adds_and_removes_accepted_findings_cleanly(alembic_cfg: Config, engine: Engine):
+    cfg = alembic_cfg
+    assert "accepted_findings" in _run_columns(engine)
+    with engine.begin() as conn:  # a run with acceptances, to see the downgrade keep the row
+        uid = conn.execute(text("INSERT INTO users (name) VALUES ('u') RETURNING id")).scalar_one()
+        pid = conn.execute(text("INSERT INTO projects (user_id, name) VALUES (:u, 'p') RETURNING id"),
+                           {"u": uid}).scalar_one()
+        conn.execute(text("INSERT INTO runs (project_id, prompt, status, accepted_findings) "
+                          "VALUES (:p, 'keep me', 'READY', '{\"attempt\": 1, \"findings\": []}')"),
+                     {"p": pid})
+    try:
+        command.downgrade(cfg, "0001")
+        assert "accepted_findings" not in _run_columns(engine)
+        with engine.connect() as conn:
+            assert conn.scalar(text("SELECT prompt FROM runs")) == "keep me"
+            assert conn.scalar(text("SELECT version_num FROM alembic_version")) == "0001"
+        command.upgrade(cfg, "head")
+        assert "accepted_findings" in _run_columns(engine)
+        with engine.connect() as conn:  # the value went with the column; the row stayed
+            assert conn.execute(text("SELECT prompt, accepted_findings FROM runs")).one() == ("keep me", None)
+        command.check(cfg)  # models and migrations agree again
+    finally:
+        command.upgrade(cfg, "head")
+        with engine.begin() as conn:
+            conn.execute(text("TRUNCATE users, projects, runs RESTART IDENTITY CASCADE"))
 
 
 _DEFS = text("""
