@@ -244,9 +244,19 @@ class GitHubPublisher:
         return self._json(resp, "sha")
 
     def _commit_to_branch(self, req: PublishRequest, default: str) -> None:
-        """Make the branch hold exactly one InfraPilot commit with these files."""
-        for _ in range(2):  # a second pass only after a 422 on creating the ref
+        """Make the branch hold these files, with one InfraPilot commit on top of it."""
+        # Two passes at most. A second pass happens only when the branch appeared
+        # (422 on creating it) or moved (422 on a non-fast-forward update) between
+        # our read and our write; it re-reads the head and rebuilds tree and commit.
+        for _ in range(2):
             head = self._ref(req.branch)
+            # A rerun builds on the BRANCH head, not the default branch: the branch
+            # may hold commits someone else pushed to it (a fix outside the folder,
+            # an edit to a generated file). Starting again from the default branch
+            # would need a force push and silently drop their work. Building on the
+            # head keeps their files, replaces only the files this run writes (and
+            # removes stale generated ones), and is a fast-forward GitHub accepts
+            # with force: false.
             base = head if head is not None else self._ref(default)
             if base is None:
                 raise PublishError("github_error", f"the default branch {default} has no commits")
@@ -262,15 +272,16 @@ class GitHubPublisher:
                                            json={"message": req.message, "tree": tree, "parents": [base]}),
                                 "sha")
             if head is not None:
-                self._call("PATCH", f"{self._r}/git/refs/heads/{req.branch}", "update the branch",
-                           json={"sha": commit, "force": False})
-                return
-            resp = self._call("POST", f"{self._r}/git/refs", "create the branch",
-                              json={"ref": f"refs/heads/{req.branch}", "sha": commit}, allow=(422,))
+                resp = self._call("PATCH", f"{self._r}/git/refs/heads/{req.branch}", "update the branch",
+                                  json={"sha": commit, "force": False}, allow=(422,))
+            else:
+                resp = self._call("POST", f"{self._r}/git/refs", "create the branch",
+                                  json={"ref": f"refs/heads/{req.branch}", "sha": commit}, allow=(422,))
             if resp.status_code != 422:
                 return
-            # 422: the branch exists now (an earlier try made it). Read it again.
-        raise PublishError("github_error", f"the branch {req.branch} kept changing while publishing")
+            # 422: the branch was created or moved meanwhile. Our commit is left
+            # unreferenced (harmless); read the branch again and rebuild once.
+        raise PublishError("branch_changed", "the branch changed while publishing; approve again")
 
     def _find_pr(self, owner: str, branch: str) -> PullRequest | None:
         resp = self._call("GET", f"{self._r}/pulls", "list pull requests",

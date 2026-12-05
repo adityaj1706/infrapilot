@@ -63,6 +63,15 @@ class FakeGitHub:
         self.trees[sha] = dict(files)
         return sha
 
+    def push(self, changes: dict[str, str], branch: str = BRANCH) -> str:
+        """Someone else commits `changes` (path -> content) on top of the branch."""
+        head = self.refs[f"heads/{branch}"]
+        files = {**self.trees[self.commits[head]["tree"]], **{p: self._blob(c) for p, c in changes.items()}}
+        sha = f"C{len(self.commits)}"
+        self.commits[sha] = {"tree": self._tree_sha(files), "parents": [head], "message": "someone else"}
+        self.refs[f"heads/{branch}"] = sha
+        return sha
+
     def commit_count(self) -> int:
         return len(self.commits) - 1
 
@@ -340,6 +349,60 @@ def test_rerun_with_changed_files_adds_one_fast_forward_commit(gh, clock):
     head = gh.commits[gh.refs[f"heads/{BRANCH}"]]
     assert head["parents"] == [first] and gh.commit_count() == 2 and len(gh.prs) == 1
     assert ("PATCH", f"/git/refs/heads/{BRANCH}") in gh.calls
+
+
+def test_rerun_on_a_branch_someone_else_pushed_to_builds_on_its_head(gh, clock):
+    publisher(clock)(request())
+    # Another person's commit on the infrapilot branch: a file outside our folder,
+    # and an edit to a generated file inside it.
+    foreign = gh.push({"docs/notes.md": "their notes", f"{FOLDER}/network.tf": "# their edit\n"})
+    gh.calls.clear()
+
+    pr = publisher(clock)(request())  # the rerun
+
+    head = gh.commits[gh.refs[f"heads/{BRANCH}"]]
+    assert head["parents"] == [foreign]  # built on the branch head, not on the default branch
+    files = gh.branch_files()
+    assert files["docs/notes.md"] == gh._blob("their notes")  # their outside file is kept
+    assert files[f"{FOLDER}/network.tf"] == gh._blob("# net\n")  # the generated file is ours again
+    assert ("GET", "/git/commits/" + foreign) in gh.calls
+    assert ("GET", "/git/ref/heads/trunk") not in gh.calls  # the default branch is not the base
+    assert ("PATCH", f"/git/refs/heads/{BRANCH}") in gh.calls  # a fast-forward update, no force
+    assert pr.number == 10 and len(gh.prs) == 1
+
+
+def _move_branch_on_patch(gh, times: int):
+    """The branch moves (someone pushes) just before each of the first `times` PATCHes."""
+    left = [times]
+
+    def hook(method, path, body):
+        if method == "PATCH" and left[0] > 0:
+            left[0] -= 1
+            gh.push({f"other/file{left[0]}.txt": "x"})
+
+    gh.before = hook
+
+
+def test_non_fast_forward_update_rereads_the_branch_and_retries_once(gh, clock):
+    publisher(clock)(request())
+    _move_branch_on_patch(gh, times=1)
+    gh.calls.clear()
+    publisher(clock)(request({**FILES, "network.tf": "# changed\n"}))
+    assert gh.calls.count(("PATCH", f"/git/refs/heads/{BRANCH}")) == 2  # 422, then accepted
+    assert gh.calls.count(("POST", "/git/commits")) == 2  # the commit is rebuilt on the new head
+    files = gh.branch_files()
+    assert files[f"{FOLDER}/network.tf"] == gh._blob("# changed\n")
+    assert files["other/file0.txt"] == gh._blob("x")  # the commit that moved the branch is kept
+
+
+def test_branch_that_keeps_moving_gives_up_after_one_retry(gh, clock):
+    publisher(clock)(request())
+    _move_branch_on_patch(gh, times=5)
+    gh.calls.clear()
+    err = error_of(lambda: publisher(clock)(request({**FILES, "network.tf": "# changed\n"})))
+    assert (err.cls, err.message) == ("branch_changed", "the branch changed while publishing; approve again")
+    assert gh.calls.count(("PATCH", f"/git/refs/heads/{BRANCH}")) == 2
+    assert ("POST", "/pulls") not in gh.calls and clock.sleeps == []
 
 
 # --- the folder: only generated files are deleted ----------------------------------------
