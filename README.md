@@ -81,8 +81,48 @@ unsupported, or `--out` is refused; on 1 and 3 they are kept for inspection.
 | 0 | fmt, init and validate passed and the Checkov scan completed (failed checks are a warning) |
 | 1 | fmt, init or validate failed |
 | 2 | bad input: invalid spec, unsupported component, `--out` not new/empty |
-| 3 | sandbox problem: SandboxError, Docker unavailable, timeout, out of memory, or the Checkov scan did not complete |
+| 3 | sandbox problem: SandboxError, Docker unavailable, timeout, out of memory, out of writable space, or the Checkov scan did not complete |
 | 130 | interrupted with Ctrl+C |
+
+### Sandbox isolation
+
+Every sandbox container (`app/sandbox/runner.py`, `CONTAINER_KWARGS`) runs the
+image's fixed entrypoint with: no network, user 10001, all capabilities dropped,
+`no-new-privileges`, 1 CPU, 256 pids, a 120 s timeout, no environment from the
+host, no mounts from the host, labels `infrapilot.sandbox=1` and
+`infrapilot.run_id`, and it is always removed.
+
+- **Read-only root filesystem.** The only writable places are tmpfs mounts
+  (in-memory filesystems) with explicit sizes, all `noexec,nosuid,nodev`:
+  `/work` 32 MiB, `/tmp` 32 MiB, `/dev/shm` 8 MiB. Measured on the largest
+  fixture: `/work` holds ~30 KB (inputs, the `.terraform` symlink tree, the lock
+  file), `/tmp` ~250 KB (Checkov's grammar cache), `/dev/shm` nothing. HOME is
+  not writable and nothing needs it. A full area stops the run with
+  `sandbox_disk_full` ("the sandbox ran out of writable space"), not a crash.
+- **Largest file**: 16 MiB (`RLIMIT_FSIZE`), below the tmpfs sizes, so one
+  runaway file stops with EFBIG before it fills an area.
+- **Transfer.** Docker's archive API cannot write into a read-only container
+  (it refuses with "container rootfs is marked read-only", even into a tmpfs)
+  and cannot see tmpfs contents. So the `.tf` files go in as a tar on the
+  container's stdin and the result comes back as JSON on its stdout, with logs
+  on stderr, over one Docker attach socket. No host path is involved.
+- **Memory: 1608 MiB** = a 1.5 GiB process budget + every tmpfs at full size.
+  The lowest limit at which a full run passes (`terraform validate` is the
+  peak): 512 MiB on amd64 (Task 3) and 768 MiB under Rosetta emulation on
+  Apple Silicon (OOM-killed at 704 MiB). 1.5 GiB is 2x the emulated floor.
+  tmpfs pages are charged to the container's memory limit and cannot be
+  reclaimed (there is no swap): 400 MiB written into a tmpfs under a 256 MiB
+  limit got the container OOM-killed. So the limit must cover every tmpfs
+  size, or filling one would be an OOM kill instead of a clean "disk full".
+
+**Orphaned containers.** A container whose worker was killed stays behind. The
+worker removes them on start and every 5 minutes (`--cleanup-every`,
+`app/runs/cleanup.py`), only when the database says nobody can be using them:
+the run is READY or terminal, or active with a heartbeat older than the stale
+threshold (its worker is dead), or not in this database and the container is
+older than 1 hour (`--orphan-max-age`). Containers without a `run_id` label
+(the CLI's) are never touched. If Docker is down, the worker logs a warning and
+carries on.
 
 ## From a prompt (LLM parser)
 
@@ -191,7 +231,13 @@ at runtime.)
   labelled `infrapilot.infracost=1` and `infrapilot.run_id`. Its only
   environment variable from the worker is `INFRACOST_API_KEY`: no AWS, LLM or
   GitHub keys. Files go in and the JSON report comes out through the Docker
-  archive API. The key is never logged or stored, but it is in the
+  archive API. **Known gap: its root filesystem is writable** (one file is
+  capped at 10 MB, total disk use is not). The sandbox's read-only root needs
+  something in the container to unpack the tar from stdin into a tmpfs; this
+  image is distroless, with no shell or Python, only the `infracost` binary as
+  the entrypoint, and the archive API cannot write into a read-only container.
+  Closing it means adding a pinned helper binary to the image. The risk is
+  lower than the sandbox's: it runs no provider plugins. The key is never logged or stored, but it is in the
   container's configuration, so anyone who can run `docker inspect` on the
   host can read it. **Run the worker only on a host where Docker access is
   trusted** (it is root-equivalent anyway, blueprint section 7).

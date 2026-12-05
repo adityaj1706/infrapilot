@@ -17,8 +17,13 @@ Work through `TASKS.md` in order, one task per session.
 4. Status changes go through `app.runs.states.assert_transition`.
 5. Sandbox commands are the fixed argv lists in `sandbox/runner.py`.
    Never `shell=True`. Never build a command from user or LLM text.
-6. Sandbox containers get: no network, no bind mounts, no Docker socket,
-   no secrets. Files go in and out through the Docker archive API.
+6. Sandbox containers get: no network, no bind mounts or volumes, no host
+   paths, no Docker socket, no secrets. Their root filesystem is read-only;
+   the only writable places are size-limited tmpfs mounts. Files go in as a
+   tar on the container's stdin and the result comes out on its stdout, over
+   the Docker attach stream: in memory, never through a host path. (The cost
+   container, which has network and one secret, still uses the Docker archive
+   API: see Task 18 notes.)
 7. The API process does no slow or external work. The worker does.
 8. No `terraform plan` or `apply`. No AWS credentials anywhere.
 9. Secrets come from environment variables only. Never log or return them.
@@ -92,7 +97,11 @@ Tested: `app/spec`, `app/runs/states.py`, `app/findings/models.py`,
 `app/terraform` (golden tests, including the database template),
 `app/sandbox` and `sandbox/` (unit tests, plus Docker integration tests via
 `make test-integration`, not run in CI).
-Sandbox known gap: writable root filesystem and no total disk quota (P1).
+Sandbox (Task 18): read-only root; tmpfs `/work` 32 MiB, `/tmp` 32 MiB, `/dev/shm` 8 MiB;
+files 16 MiB max; memory 1608 MiB = 1.5 GiB process budget + every tmpfs (tmpfs counts
+toward the limit); tar in on stdin, JSON result out on stdout (`StreamPump`). A full area
+gives `disk_full` and the run fails `sandbox_disk_full`. Known gap: the Infracost container
+keeps a writable root (distroless, nothing inside can unpack stdin).
 API (`make api`, `app/api/`): projects, submit (Idempotency-Key), run status,
 files, findings, cancel, SSE events (`event: end` closes the stream at READY or a
 terminal state). Demo user only; 503 `demo_user_missing` until `make seed`.
@@ -158,6 +167,7 @@ Docker error records `cost` as `{source: "unavailable", reason, message}` and th
 still reaches READY; a `cost` event either way. Estimates are reused for 24 h by
 byte-identical files (`files_hash`) and the same CLI version. Cost tab on the run page.
 Sandbox containers carry `infrapilot.sandbox=1` and `infrapilot.run_id` labels
-(cost containers `infrapilot.infracost=1` and `infrapilot.run_id`);
-nothing removes orphaned containers yet (future: remove only containers whose
-run is finished or stale in the database).
+(cost containers `infrapilot.infracost=1` and `infrapilot.run_id`). The worker sweeps on
+start and every 5 min (`app/runs/cleanup.py`, pure `removal_reason`): removes a labelled
+container when its run is READY/terminal, active with a stale heartbeat, or unknown to this
+database and older than 1 h; never one without a `run_id` label. Docker down: a warning.
