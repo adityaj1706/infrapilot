@@ -1,4 +1,4 @@
-"""Runs: submit, read status, files and findings, cancel, approve.
+"""Runs: submit, read status, files and findings, cancel, approve, pull request.
 
 Concurrency rests on database constraints, never on check-then-insert:
 `uq_runs_one_active_per_project` allows one active run per project, and
@@ -23,6 +23,7 @@ from app.api.deps import (
     assert_run_visible,
     owned_project,
     owned_run_query,
+    projects,
     runs,
 )
 from app.api.errors import ApiError, not_found
@@ -33,6 +34,7 @@ from app.api.schemas import (
     CancelResult,
     Cost,
     FileOut,
+    PullRequestOut,
     RunAccepted,
     RunCreate,
     RunFiles,
@@ -164,6 +166,12 @@ def _stored_cost(run_id: uuid.UUID, raw: dict[str, Any] | None) -> Cost | None:
         return None
 
 
+def _pr(r: Any) -> PullRequestOut | None:
+    if r.pr_url is None or r.pr_number is None or r.branch is None:
+        return None
+    return PullRequestOut(url=r.pr_url, number=r.pr_number, branch=r.branch)
+
+
 def _stored_approval(run_id: uuid.UUID, raw: dict[str, Any] | None) -> Approval | None:
     if raw is None:
         return None
@@ -193,8 +201,21 @@ def get_run(run_id: uuid.UUID, engine: EngineDep, user_id: UserIdDep) -> RunOut:
         explicit_paths=r.explicit_paths, attempt_count=r.attempt_count,
         attempts=[AttemptSummary(**a._mapping) for a in rows], repairs=repairs,
         cost=_stored_cost(r.id, r.cost), cost_source=r.cost_source, error=r.error,
-        cancel_requested=r.cancel_requested, created_at=r.created_at, updated_at=r.updated_at,
+        cancel_requested=r.cancel_requested, pr=_pr(r), created_at=r.created_at, updated_at=r.updated_at,
     )
+
+
+@router.get("/runs/{run_id}/pr", response_model=PullRequestOut)
+def get_pr(run_id: uuid.UUID, engine: EngineDep, user_id: UserIdDep) -> PullRequestOut:
+    """The run's pull request; 404 until it is published."""
+    with engine.connect() as conn:
+        r = conn.execute(owned_run_query(run_id, user_id, runs.c.pr_url, runs.c.pr_number,
+                                         runs.c.branch)).first()
+    if r is None:
+        raise not_found("run")
+    if (pr := _pr(r)) is None:
+        raise not_found("pull request")
+    return pr
 
 
 @router.get("/runs/{run_id}/files", response_model=RunFiles)
@@ -290,7 +311,7 @@ def _approve(engine: Engine, run_id: uuid.UUID, user_id: int, body: ApproveReque
     with engine.begin() as conn:
         # FOR UPDATE: a second approve waits here, then sees PUBLISHING and gets 409.
         row = conn.execute(
-            owned_run_query(run_id, user_id, runs.c.status, runs.c.attempt_count)
+            owned_run_query(run_id, user_id, runs.c.status, runs.c.attempt_count, projects.c.github_repo)
             .with_for_update(of=runs)
         ).first()
         if row is None:
@@ -299,6 +320,9 @@ def _approve(engine: Engine, run_id: uuid.UUID, user_id: int, body: ApproveReque
         if current != S.READY:
             raise ApiError(409, "not_ready", f"run is {current.value}; only a READY run can be approved",
                            status=current.value)
+        if not row.github_repo:  # never send a run to PUBLISHING just to bounce back
+            raise ApiError(409, "no_github_repo", "this project has no GitHub repository to open the pull "
+                           "request in; create a project with a repository (owner/name)")
         stored = conn.scalar(select(attempts.c.findings).where(
             attempts.c.run_id == run_id, attempts.c.attempt_no == row.attempt_count))
         findings = [Finding.model_validate(f) for f in stored or []]

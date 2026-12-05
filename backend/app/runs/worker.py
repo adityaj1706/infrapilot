@@ -19,8 +19,10 @@ PARSING calls the LLM chosen by LLM_PROVIDER (see app.integrations.llm). With
 LLM_PROVIDER=gemini and no LLM_API_KEY the worker refuses to start.
 ESTIMATING runs Infracost when INFRACOST_API_KEY is set; without it every run
 records "Cost unavailable" and still reaches READY.
-PUBLISHING is a placeholder (steps.publishing) until Task 17: it sends an
-approved run back to READY with "Publishing to GitHub isn't available yet".
+PUBLISHING opens the pull request with GITHUB_TOKEN (app.integrations.github):
+PUBLISHED on success, back to READY with the error otherwise. Without a token
+the worker starts with one warning and every publish returns to READY with
+"GitHub token not configured".
 """
 from __future__ import annotations
 
@@ -39,6 +41,7 @@ from sqlalchemy import Connection, Engine, func, insert, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.settings import Settings, get_settings
+from app.integrations.github import GitHubPublisher, PublishFn, not_configured
 from app.integrations.infracost import run_infracost
 from app.integrations.llm import LLMConfigError, make_clients
 from app.models.tables import Run, RunEvent
@@ -145,6 +148,7 @@ class Worker:
         engine: Engine,
         *,
         parse: ParseFn,  # required: no default that could call a real LLM by accident
+        publish: PublishFn,  # required: no default that could call GitHub by accident
         worker_id: str | None = None,
         sandbox: SandboxFn = run_sandbox,
         sandbox_timeout_s: int = SANDBOX_TIMEOUT_S,
@@ -162,7 +166,7 @@ class Worker:
         self.engine = engine
         self.id = worker_id or make_worker_id()
         self.ctx = StepContext(parse=parse, sandbox=sandbox, sandbox_timeout_s=sandbox_timeout_s,
-                               estimate=estimate)
+                               estimate=estimate, publish=publish)
         self.stale_after = timedelta(seconds=stale_after_s)
         self.heartbeat_s = heartbeat_s
         self.idle_s = idle_s
@@ -362,6 +366,14 @@ def make_estimate(settings: Settings) -> EstimateFn | None:
     return functools.partial(run_infracost, api_key=key)
 
 
+def make_publish(settings: Settings) -> PublishFn | None:
+    """The GitHub publisher bound to the token, or None when no token is configured."""
+    token = settings.github_token
+    if token is None or not token.get_secret_value().strip():
+        return None
+    return GitHubPublisher(token)
+
+
 def main(argv: list[str] | None = None) -> int:
     from app.core.db import make_engine
     from app.core.logging import configure_logging
@@ -377,10 +389,16 @@ def main(argv: list[str] | None = None) -> int:
     estimate = make_estimate(settings)
     if estimate is None:
         log.warning("INFRACOST_API_KEY not set: runs will show \"Cost unavailable\"")
+    publish = make_publish(settings)
+    if publish is None:
+        log.warning("GITHUB_TOKEN not set: approved runs return to READY with "
+                    "\"GitHub token not configured\"")
+        publish = not_configured
     engine = make_engine()
     try:
-        worker = Worker(engine, parse=parse, estimate=estimate, stale_after_s=args.stale_after,
-                        heartbeat_s=args.heartbeat, idle_s=args.idle, max_recoveries=args.max_recoveries)
+        worker = Worker(engine, parse=parse, estimate=estimate, publish=publish,
+                        stale_after_s=args.stale_after, heartbeat_s=args.heartbeat, idle_s=args.idle,
+                        max_recoveries=args.max_recoveries)
         worker.run_forever(threading.Event())
     except ValueError as exc:
         log.error("bad configuration: %s", exc)

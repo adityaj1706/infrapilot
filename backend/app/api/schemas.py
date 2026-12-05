@@ -99,6 +99,12 @@ class AttemptSummary(BaseModel):
 Cost = Annotated[CostEstimate | CostUnavailable, Field(discriminator="source")]
 
 
+class PullRequestOut(BaseModel):
+    url: str
+    number: int
+    branch: str
+
+
 class RunOut(BaseModel):
     id: uuid.UUID
     project_id: int
@@ -114,7 +120,7 @@ class RunOut(BaseModel):
     error: dict[str, Any] | None
     cancel_requested: bool
     accepted_findings: Approval | None  # set at approval; null if never approved
-    pr: None = None  # filled by the publishing task
+    pr: PullRequestOut | None  # set when the run is PUBLISHED
     created_at: datetime
     updated_at: datetime
 
@@ -175,7 +181,7 @@ class RunEventOut(BaseModel):
 
     id: int
     # "created", "status", "parsed", "repair", "repair_stopped", "cost", "cancel_requested", "recovered",
-    # "approved", "publish_unavailable"
+    # "approved", "published", "publish_failed" ("publish_unavailable" in runs from before Task 17)
     type: str
     payload: dict[str, Any]
     created_at: datetime
