@@ -225,13 +225,19 @@ and the `explicit` pointers. The prompts never repeat the system prompt's
 examples, and the prompt was not tuned toward them. Full method and every run:
 [backend/evals/README.md](backend/evals/README.md).
 
-| Run (2026-12-01) | Model | Score | Stated insecure values the model replaced |
+| Run | Model | Score | Stated insecure values the model replaced |
 |---|---|---|---|
-| 1–3 | `gemini-3.5-flash-lite` | 103–105 / 112 (92–94%) | 3 of 6 in each run |
-| 4 | `gemini-3.6-flash` (now the default) | 112 / 112 (100%), 12 of 12 cases | 0 of 6 |
+| 1–3 (2026-12-01) | `gemini-3.5-flash-lite` | 103–105 / 112 (92–94%) | 3 of 6 in each run |
+| 4 (2026-12-01) | `gemini-3.6-flash` (now the default) | 112 / 112 (100%), 12 of 12 cases | 0 of 6 |
+| 2026-12-06, **partial** | `gemini-3.6-flash` | 91 / 92 over the 10 cases that ran, 9 of 10 fully correct; **2 cases did not run** (rate limits used up the call cap) | 1 of the 2 that ran (encryption off) |
 
-That's one run of the default model. It shows the model *can* keep every stated
-value, not that it always will. Check the parsed spec before you approve.
+**The 2026-12-06 run is partial.** Rate limits (429) used up the 20-call cap before
+two cases got an answer. The eval now reports such cases as NOT RUN and leaves
+them out of accuracy, instead of scoring them 0 (see
+[backend/evals/README.md](backend/evals/README.md#cases-that-did-not-run)). A full
+rerun is pending. Its one real miss: asked to turn encryption off, the model
+returned it on. Run 4's 0 of 6 shows the model *can* keep every stated value.
+This run shows it doesn't always. Check the parsed spec before you approve.
 
 Real mode also showed the other side of strict validation. On 2026-12-06, one
 compose run failed in PARSING because the model wrote a malformed `explicit`

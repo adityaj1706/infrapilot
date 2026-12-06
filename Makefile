@@ -40,7 +40,8 @@ test-llm:
 test-github:
 	cd backend && .venv/bin/python -m pytest -q -s -m github tests/live
 
-# Scores the parser against backend/evals/cases.json with the real API (about 10-20 calls).
+# Scores the parser against backend/evals/cases.json with the real API (10-20 calls,
+# 12 s apart by default: EVAL_SPACING_S=<seconds> make eval).
 eval:
 	cd backend && .venv/bin/python -m evals.run
 

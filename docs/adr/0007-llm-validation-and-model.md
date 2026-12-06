@@ -29,6 +29,8 @@ checked would flow straight into templates.
 - Invalid output can't reach the renderer, and it fails loudly. On 2026-12-06 a
   real-mode run failed this way (a malformed `explicit` pointer, twice), and the
   retry passed.
+- 3.6 Flash does not always keep stated values: in a partial run on 2026-12-06 it
+  turned encryption back on in 1 of 2 counted cases (`backend/evals/README.md`).
 - The "You asked" tag and the repair lock depend on the model's `explicit` list.
   A model that changes a value but still lists its pointer isn't caught, so the
   user must read the values.

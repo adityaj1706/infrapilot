@@ -7,18 +7,27 @@ counts, whether anything is unsupported, exact field values (JSON pointers),
 and optionally the exact set of explicit pointers. A case scores
 passed/total checks; the overall score sums all cases.
 
-Free tier: calls are spaced CALL_SPACING_S apart and capped at MAX_CALLS for
-the whole run (re-asks, retries and fallback calls count). A case that needs a
-call past the cap fails as LLMUnavailable. Never run in CI.
+Free tier: calls are spaced EVAL_SPACING_S apart (default 12 s, to stay under
+per-minute limits) and capped at MAX_CALLS for the whole run (re-asks, retries
+and fallback calls count). The spacing waits are not charged to the parse
+deadline (LLM_DEADLINE_S), so a long spacing cannot time a case out.
 
-Each run's per-case results (with the parsed spec) and overall score are saved to
-evals/results/<UTC timestamp>.json (git-ignored).
+A case whose parse ends in LLMUnavailable (rate limits, the call cap, an outage)
+got no answer from the model: it is reported NOT RUN with the reason and left
+out of the accuracy score. Output that fails validation twice is the model's
+answer, so it counts as FAIL (0 checks passed). The summary gives accuracy over
+the completed cases and how many cases did not run. Never run in CI.
+
+Each run's per-case results (status, the model that answered, the parsed spec)
+and the summary are saved to evals/results/<UTC timestamp>.json (git-ignored).
 """
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -26,30 +35,58 @@ from typing import Any
 from app.core.settings import get_settings
 from app.integrations.llm import LLMClient, LLMConfigError, LLMPermanentError, make_clients
 from app.spec.models import resolve_pointer
-from app.spec.parser import ParseError, parse_prompt
+from app.spec.parser import LLMUnavailable, ParseError, parse_prompt_detailed
 
 CASES = Path(__file__).with_name("cases.json")
 RESULTS = Path(__file__).with_name("results")
 MAX_CALLS = 20
-CALL_SPACING_S = 5.0
+DEFAULT_SPACING_S = 12.0  # free tier: about 5 calls a minute at most
+
+
+def spacing_from_env() -> float:
+    """EVAL_SPACING_S: seconds between calls (default 12). Raises ValueError if not >= 0."""
+    raw = os.environ.get("EVAL_SPACING_S", "").strip()
+    if not raw:
+        return DEFAULT_SPACING_S
+    value = float(raw)  # ValueError for text
+    if not value >= 0:  # also rejects nan
+        raise ValueError(f"must be a number >= 0, got {raw!r}")
+    return value
 
 
 class CallBudget:
-    """Shared by the primary and fallback clients: spacing and one cap for the run."""
+    """Shared by the primary and fallback clients: spacing and one cap for the run.
 
-    def __init__(self, cap: int, spacing_s: float):
+    `clock()` is the time minus every spacing wait so far. The parser gets it as its
+    clock, so the deadline covers the model's own time (calls, its backoff, the
+    re-ask) and never the waits this eval adds between calls."""
+
+    def __init__(self, cap: int, spacing_s: float, *,
+                 clock: Callable[[], float] = time.monotonic,
+                 sleep: Callable[[float], None] = time.sleep):
         self.cap, self.spacing_s = cap, spacing_s
+        self._clock, self.sleep = clock, sleep
         self.calls = 0
-        self._last = 0.0
+        self.spaced_s = 0.0
+        self._last: float | None = None
+
+    @property
+    def exhausted(self) -> bool:
+        return self.calls >= self.cap
+
+    def clock(self) -> float:
+        return self._clock() - self.spaced_s
 
     def take(self) -> None:
-        if self.calls >= self.cap:
+        if self.exhausted:
             raise LLMPermanentError("eval call cap reached")
-        wait = self._last + self.spacing_s - time.monotonic()
-        if self._last and wait > 0:
-            time.sleep(wait)
+        if self._last is not None:
+            wait = self._last + self.spacing_s - self._clock()
+            if wait > 0:
+                self.sleep(wait)
+                self.spaced_s += wait
         self.calls += 1
-        self._last = time.monotonic()
+        self._last = self._clock()
 
 
 class CappedClient:
@@ -96,12 +133,22 @@ def score(expect: dict[str, Any], data: dict[str, Any]) -> list[tuple[str, bool,
     return checks
 
 
+def _check_count(expect: dict[str, Any]) -> int:
+    return (1 + len(expect.get("counts", {})) + len(expect.get("fields", {}))
+            + ("unsupported" in expect) + ("explicit" in expect))
+
+
 def main() -> int:
     settings = get_settings()
     if settings.llm_provider != "gemini":
         print("make eval needs LLM_PROVIDER=gemini (the fake would score nothing real)")
         return 2
-    budget = CallBudget(MAX_CALLS, CALL_SPACING_S)
+    try:
+        spacing = spacing_from_env()
+    except ValueError as exc:
+        print(f"EVAL_SPACING_S: {exc}")
+        return 2
+    budget = CallBudget(MAX_CALLS, spacing)
     try:
         primary, fallback = make_clients(settings)
     except LLMConfigError as exc:
@@ -112,48 +159,67 @@ def main() -> int:
     cases = json.loads(CASES.read_text())
     started = datetime.now(UTC)
     print(f"model {settings.llm_model}, fallback {settings.llm_fallback_model or 'none'}, "
-          f"{len(cases)} cases, cap {MAX_CALLS} calls\n")
+          f"{len(cases)} cases, cap {MAX_CALLS} calls, {spacing:g} s apart\n")
 
     results: list[dict[str, Any]] = []
     total_pass = total = full = 0
+    not_run: list[str] = []
     for case in cases:
         before = budget.calls
+        result: dict[str, Any] = {"id": case["id"]}
         try:
-            spec = parse_prompt(case["prompt"], client, fallback=fallback_client,
-                                deadline_s=settings.llm_deadline_s)
+            parsed = parse_prompt_detailed(case["prompt"], client, fallback=fallback_client,
+                                           deadline_s=settings.llm_deadline_s,
+                                           sleep=budget.sleep, clock=budget.clock)
+        except LLMUnavailable as exc:
+            # No answer from the model: not an accuracy result.
+            reason = f"call cap of {MAX_CALLS} reached" if budget.exhausted else str(exc)
+            not_run.append(case["id"])
+            print(f"NOT RUN {case['id']:<21} ({reason}; {budget.calls - before} call(s))")
+            results.append({**result, "status": "not_run", "reason": reason,
+                            "calls": budget.calls - before})
+            continue
         except ParseError as exc:
-            n = 1 + len(case["expect"].get("counts", {})) + len(case["expect"].get("fields", {})) \
-                + ("unsupported" in case["expect"]) + ("explicit" in case["expect"])
+            # The model answered, but invalidly twice: a real failure, scored 0.
+            n = _check_count(case["expect"])
             total += n
             error = f"{type(exc).__name__}: {exc}"
-            print(f"FAIL {case['id']:<24} 0/{n}  ({error})")
-            results.append({"id": case["id"], "passed": 0, "total": n, "calls": budget.calls - before,
-                            "error": error, "failures": []})
+            print(f"FAIL    {case['id']:<21} 0/{n}  ({error})")
+            results.append({**result, "status": "fail", "passed": 0, "total": n,
+                            "calls": budget.calls - before, "error": error, "failures": []})
             continue
-        data = spec.model_dump(mode="json")
+        data = parsed.spec.model_dump(mode="json")
         checks = score(case["expect"], data)
         passed = sum(ok for _, ok, _ in checks)
         total_pass, total = total_pass + passed, total + len(checks)
         full += passed == len(checks)
-        mark = "ok  " if passed == len(checks) else "FAIL"
-        print(f"{mark} {case['id']:<24} {passed}/{len(checks)}  ({budget.calls - before} call(s))")
-        failures = [{"check": name, "detail": detail} for name, ok, detail in checks if not ok]
+        ok = passed == len(checks)
+        answered = f"{parsed.model}{' (fallback)' if parsed.fallback else ''}"
+        print(f"{'ok     ' if ok else 'FAIL   '} {case['id']:<21} {passed}/{len(checks)}  "
+              f"({budget.calls - before} call(s), {answered})")
+        failures = [{"check": name, "detail": detail} for name, good, detail in checks if not good]
         for f in failures:
-            print(f"       {f['check']}: {f['detail']}")
-        results.append({"id": case["id"], "passed": passed, "total": len(checks),
-                        "calls": budget.calls - before, "error": None, "failures": failures,
+            print(f"        {f['check']}: {f['detail']}")
+        results.append({**result, "status": "ok" if ok else "fail", "passed": passed,
+                        "total": len(checks), "calls": budget.calls - before, "model": parsed.model,
+                        "fallback": parsed.fallback, "error": None, "failures": failures,
                         "spec": data})
 
+    completed = len(cases) - len(not_run)
     pct = 100 * total_pass / total if total else 0.0
-    print(f"\noverall {total_pass}/{total} checks ({pct:.0f}%), {full}/{len(cases)} cases fully correct, "
-          f"{budget.calls} API calls")
+    print(f"\naccuracy {total_pass}/{total} checks ({pct:.0f}%) over {completed} completed case(s), "
+          f"{full}/{completed} fully correct; {budget.calls} API calls")
+    if not_run:
+        print(f"NOT RUN: {len(not_run)} of {len(cases)} case(s) got no answer ({', '.join(not_run)}); "
+              f"the accuracy above leaves them out. Rerun when the rate limit resets.")
     RESULTS.mkdir(exist_ok=True)
     path = RESULTS / f"{started.strftime('%Y%m%dT%H%M%SZ')}.json"
     path.write_text(json.dumps({
         "started": started.isoformat(timespec="seconds"), "model": settings.llm_model,
-        "fallback_model": settings.llm_fallback_model, "calls": budget.calls,
-        "overall": {"passed": total_pass, "total": total, "percent": round(pct, 1),
-                    "cases_fully_correct": full, "cases": len(cases)},
+        "fallback_model": settings.llm_fallback_model, "calls": budget.calls, "spacing_s": spacing,
+        "accuracy": {"passed": total_pass, "total": total, "percent": round(pct, 1),
+                     "cases_fully_correct": full, "cases_completed": completed},
+        "not_run": {"count": len(not_run), "cases": not_run},
         "cases": results,
     }, indent=2) + "\n")
     print(f"saved {path.relative_to(Path.cwd()) if path.is_relative_to(Path.cwd()) else path}")
