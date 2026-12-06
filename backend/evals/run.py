@@ -53,8 +53,13 @@ class CallBudget:
 
 
 class CappedClient:
+    """An LLMClient that charges every call to the run's budget. It must offer the whole
+    LLMClient interface (`model` and `generate_json`): the parser reads both
+    (tests/unit/test_eval_runner.py runs main() with a fake client to keep it so)."""
+
     def __init__(self, inner: LLMClient, budget: CallBudget):
         self.inner, self.budget = inner, budget
+        self.model = inner.model
 
     def generate_json(self, system: str, user: str, schema: dict[str, Any], *,
                       timeout_s: float | None = None) -> str:
