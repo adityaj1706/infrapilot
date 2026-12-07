@@ -1,4 +1,4 @@
-.PHONY: install api web api-types test test-e2e test-llm test-github eval test-integration test-acceptance test-db lint db migrate seed sandbox infracost lock-sandbox
+.PHONY: install demo-smoke api web api-types test test-e2e test-llm test-github eval test-integration test-acceptance test-db lint db migrate seed sandbox infracost lock-sandbox
 
 VENV := backend/.venv
 PY := $(VENV)/bin/python
@@ -7,6 +7,10 @@ install:
 	python3 -m venv $(VENV)
 	$(PY) -m pip install -q --upgrade pip
 	$(PY) -m pip install -e "backend[dev]"
+
+# Checks a running `docker compose up` demo (API_PORT, WEB_PORT): a replay run submitted through the API reaches READY.
+demo-smoke:
+	scripts/demo-smoke.sh
 
 # HTTP API on localhost only. Needs make db, make migrate and make seed.
 API_HOST ?= 127.0.0.1
@@ -36,7 +40,8 @@ test-llm:
 test-github:
 	cd backend && .venv/bin/python -m pytest -q -s -m github tests/live
 
-# Scores the parser against backend/evals/cases.json with the real API (about 10-20 calls).
+# Scores the parser against backend/evals/cases.json with the real API (10-20 calls,
+# 12 s apart by default: EVAL_SPACING_S=<seconds> make eval).
 eval:
 	cd backend && .venv/bin/python -m evals.run
 

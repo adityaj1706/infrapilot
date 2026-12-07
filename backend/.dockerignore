@@ -1,0 +1,13 @@
+# Only alembic.ini, migrations/, app/ and pyproject.toml are copied; this keeps the
+# build context small and makes sure nothing secret or local can be sent.
+**/.env
+**/.env.*
+.venv
+**/__pycache__
+**/*.pyc
+*.egg-info
+.pytest_cache
+.ruff_cache
+tests
+evals
+scripts

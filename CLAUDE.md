@@ -83,6 +83,9 @@ make test-llm    one live Gemini test (marker: llm; needs LLM_API_KEY; not in CI
 make test-github one live PR in the sandbox repo (marker: github; needs GITHUB_TOKEN and
                  INFRAPILOT_GITHUB_TEST_REPO; not in CI)
 make eval        parser evals with the real API (backend/evals; not in CI)
+docker compose up  the whole demo on localhost:8080 (replay mode; real mode: REPLAY_MODE=0
+                 and keys in .env); only the worker gets the Docker socket
+make demo-smoke  checks a running compose demo: a replay run reaches READY (CI job compose)
 make test-e2e    Playwright (frontend/e2e): replay worker, real API, sandbox, PostgreSQL;
                  database <db>_e2e, API 8001, web 5174 (built app, vite preview); fails if
                  those ports are taken (needs make db and the sandbox image)
@@ -188,3 +191,7 @@ the race gets 404 (foreign key), never a 500 or an orphan. Delete dialog on the 
 `CORS_ORIGINS` (`ApiSettings`; methods GET, POST, DELETE). Playwright: `frontend/e2e/`
 (replay flow and delete against the real stack; failure states with route mocks). CI job
 `docker`: images, `make test-integration`, `make test-acceptance`, `make test-e2e`.
+Compose demo (Task 20): `docker compose up` builds the backend, web, sandbox (amd64) and
+Infracost images and runs db, migrate, api, worker and web (nginx, 8080). Replay mode by
+default; the Docker socket and keys go to the worker only. Docs: `README.md`,
+`docs/architecture.md`, `docs/adr/` (one file per fixed decision).
